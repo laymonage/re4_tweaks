@@ -550,6 +550,12 @@ namespace
 		if (!q || *s_pDeviceLost || !s_device || !q->writePos)
 			return;
 
+		// Not earlier: loading the OpenXR runtime while the graphics driver is still starting up can deadlock, as both load
+		// DLLs and take the driver's locks in opposite order
+		static int framesDrawn = 0;
+		if (s_postProcess && framesDrawn < 60 && ++framesDrawn == 60 && (s_mode == re4t::vr::ReplayTest::Off || s_mode == re4t::vr::ReplayTest::Simulated))
+			re4t::vr::StartSession(s_device, s_mode == re4t::vr::ReplayTest::Simulated);
+
 		// Find where the frame ends
 		uint32_t end = 0, count = 0;
 		const re4t::vr::View* view = nullptr;
@@ -650,8 +656,6 @@ namespace
 void re4t::vr::OnDeviceCreated(IDirect3DDevice9* device)
 {
 	s_device = device;
-	if (re4t::cfg->bVREnabled && s_postProcess && (s_mode == ReplayTest::Off || s_mode == ReplayTest::Simulated))
-		StartSession(device, s_mode == ReplayTest::Simulated);
 }
 
 void re4t::vr::OnDeviceReset()
