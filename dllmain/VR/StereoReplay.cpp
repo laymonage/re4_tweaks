@@ -1,0 +1,547 @@
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <set>
+#include <vector>
+#include "../dllmain.h"
+#include "../Game.h"
+#include "../Settings.h"
+#include "../Patches.h"
+#include "StereoReplay.h"
+
+// The game thread records GX calls into a queue; GX_RenderThread swaps the two queues and plays the finished one.
+// We hook the last call made before that playback loop. Whatever part of the queue we play ourselves is skipped by the
+// game, because its loop continues from the queue's own read offset.
+//
+// A frame is always recorded up to GXCopyDisp, which composites, presents and releases per-frame resources, so it must
+// run once. We replay everything before it, and leave GXCopyDisp to the game.
+
+namespace
+{
+	constexpr uint32_t QueueCapacity = 0x300000;
+
+	struct Queue
+	{
+		uint8_t data[QueueCapacity];
+		uint32_t readPos;
+		uint32_t writePos;
+		uint32_t numCommands;
+	};
+
+	struct Command
+	{
+		void(__cdecl* func)(Command*);
+		uint16_t size; // including this header
+		uint16_t pad;
+	};
+
+	struct ProjectionCommand : Command
+	{
+		float mtx[4][4]; // [row][col], column vectors
+		int type;        // 0 = perspective
+	};
+	static_assert(sizeof(ProjectionCommand) == 0x4C);
+
+	// How many per-frame GXCopyTex textures are used. GXCopyTex advances the counter only when it creates a texture, so
+	// a replay has to see the same counter values as the first pass did, command by command.
+	struct CopyTexState
+	{
+		uint8_t set;
+		uint8_t used[2];
+	};
+
+	struct CopyTexCommand : Command
+	{
+		struct TexObj { int id; IDirect3DTexture9* texture; }* dest; // GXCopyTex_Impl writes { -1, texture }
+		bool clear;
+		int slot;
+	};
+	static_assert(sizeof(CopyTexCommand) == 0x14);
+
+	// Screen copies that outlive the frame. Effects such as the blur filters read a slot before writing it, which blends
+	// in the previous frame, so each eye needs its own set or it would see the other eye's image.
+	constexpr int NumSlots = 24;
+	struct SlotSize { int width, height; };
+	struct EyeHistory
+	{
+		IDirect3DTexture9* textures[NumSlots] = {};
+		SlotSize sizes[NumSlots] = {};
+		std::map<CopyTexCommand::TexObj*, IDirect3DTexture9*> dests; // what this eye's last pass left in each texture object
+	} s_history[2];
+	int s_activeEye = 0; // whose textures are in the game's own slots
+	IDirect3DTexture9** s_slotTextures;
+	SlotSize* s_slotSizes;
+	void* s_copyTexCmd;
+
+	using Clock = std::chrono::steady_clock;
+
+	void(__cdecl* FrameBegin_orig)();
+	Queue** s_ppQueue;
+	int* s_pDeviceLost;
+	void* s_copyDisp;
+	void* s_oneShot[6]; // image pack loads and texture creation
+	void* s_setProjection;
+	CopyTexState* s_pCopyTex;
+	float* s_pClearZ;
+	D3DCOLOR* s_pClearColor;
+
+	IDirect3DDevice9* s_device = nullptr;
+	IDirect3DSurface9* s_image[2] = {}; // resolved image of each pass
+	IDirect3DSurface9* s_sysmem[2] = {};
+	D3DSURFACE_DESC s_imageDesc = {};
+
+	re4t::vr::ReplayTest s_mode;
+	std::vector<CopyTexState> s_copyTexHistory;
+
+	double Ms(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+
+	bool IsOneShot(const void* f) { return std::find(std::begin(s_oneShot), std::end(s_oneShot), f) != std::end(s_oneShot); }
+
+	uint64_t Hash(const uint8_t* p, uint32_t size)
+	{
+		uint64_t h = 1469598103934665603ull;
+		for (uint32_t i = 0; i + 4 <= size; i += 4)
+			h = (h ^ *(const uint32_t*)(p + i)) * 1099511628211ull;
+		return h;
+	}
+
+	// GXSetProjection and another 4x4 matrix call are recorded by identical code, so tell them apart by what they end up
+	// calling: command -> jump thunk -> GXSetProjection_Impl
+	bool IsSetProjection(const uint8_t* cmd)
+	{
+		static const uint8_t impl[] = { 0x55, 0x8B, 0xEC, 0x8B, 0x45, 0x0C, 0x85, 0xC0, 0x75, 0x7C, 0xA3 };
+		for (int i = 0; i < 24; i++)
+		{
+			if (cmd[i] != 0xE8)
+				continue;
+			const uint8_t* p = cmd + i + 5 + *(const int32_t*)(cmd + i + 1);
+			while (*p == 0xE9)
+				p += 5 + *(const int32_t*)(p + 1);
+			return !memcmp(p, impl, sizeof(impl));
+		}
+		return false;
+	}
+
+	void ReleaseImages()
+	{
+		for (int i = 0; i < 2; i++)
+		{
+			if (s_image[i]) { s_image[i]->Release(); s_image[i] = nullptr; }
+			if (s_sysmem[i]) { s_sysmem[i]->Release(); s_sysmem[i] = nullptr; }
+		}
+	}
+
+	void SwitchEye(int eye)
+	{
+		if (eye == s_activeEye)
+			return;
+
+		EyeHistory& from = s_history[s_activeEye];
+		EyeHistory& to = s_history[eye];
+		memcpy(from.textures, s_slotTextures, sizeof(from.textures));
+		memcpy(from.sizes, s_slotSizes, sizeof(from.sizes));
+		memcpy(s_slotTextures, to.textures, sizeof(to.textures));
+		memcpy(s_slotSizes, to.sizes, sizeof(to.sizes));
+		memset(to.textures, 0, sizeof(to.textures)); // owned by the game's slots now
+
+		// Texture objects live in game memory that may have been reused since, so only touch those that still hold exactly
+		// what the other eye wrote
+		for (auto& d : to.dests)
+		{
+			auto other = from.dests.find(d.first);
+			if (other != from.dests.end() && d.first->id == -1 && d.first->texture == other->second)
+				d.first->texture = d.second;
+		}
+		s_activeEye = eye;
+	}
+
+	void ReleaseHistory()
+	{
+		for (auto& h : s_history)
+		{
+			for (auto& t : h.textures)
+				if (t) t->Release();
+			h = EyeHistory();
+		}
+		s_activeEye = 0;
+	}
+
+	bool Capture(int index)
+	{
+		IDirect3DSurface9* rt = nullptr;
+		if (FAILED(s_device->GetRenderTarget(0, &rt)))
+			return false;
+
+		D3DSURFACE_DESC desc;
+		rt->GetDesc(&desc);
+		if (s_image[0] && (desc.Width != s_imageDesc.Width || desc.Height != s_imageDesc.Height || desc.Format != s_imageDesc.Format))
+			ReleaseImages();
+
+		HRESULT hr = S_OK;
+		for (int i = 0; i < 2 && !s_image[1] && SUCCEEDED(hr); i++)
+		{
+			hr = s_device->CreateRenderTarget(desc.Width, desc.Height, desc.Format, D3DMULTISAMPLE_NONE, 0, FALSE, &s_image[i], nullptr);
+			if (SUCCEEDED(hr))
+				hr = s_device->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &s_sysmem[i], nullptr);
+		}
+		s_imageDesc = desc;
+		if (SUCCEEDED(hr))
+			hr = s_device->StretchRect(rt, nullptr, s_image[index], nullptr, D3DTEXF_NONE);
+		rt->Release();
+
+		if (FAILED(hr))
+		{
+			spd::log()->error("[VR] capture failed: {:#x}, format {}, samples {}", (uint32_t)hr, (int)desc.Format, (int)desc.MultiSampleType);
+			ReleaseImages();
+			return false;
+		}
+		return true;
+	}
+
+	void SaveBmp(const char* name, const D3DLOCKED_RECT& r)
+	{
+		const std::filesystem::path dir = std::filesystem::path(rootPath) / "vr_captures";
+		std::error_code ec;
+		std::filesystem::create_directories(dir, ec);
+		BITMAPFILEHEADER fh = {};
+		BITMAPINFOHEADER ih = {};
+		const DWORD size = s_imageDesc.Width * s_imageDesc.Height * 4;
+		fh.bfType = 0x4D42;
+		fh.bfOffBits = sizeof(fh) + sizeof(ih);
+		fh.bfSize = fh.bfOffBits + size;
+		ih.biSize = sizeof(ih);
+		ih.biWidth = s_imageDesc.Width;
+		ih.biHeight = -(LONG)s_imageDesc.Height;
+		ih.biPlanes = 1;
+		ih.biBitCount = 32;
+		std::ofstream f(dir / name, std::ios::binary);
+		f.write((const char*)&fh, sizeof(fh));
+		f.write((const char*)&ih, sizeof(ih));
+		for (UINT y = 0; y < s_imageDesc.Height; y++)
+			f.write((const char*)r.pBits + y * r.Pitch, s_imageDesc.Width * 4);
+	}
+
+	// Reads both images back. Slow, so only done now and then.
+	void CompareImages(uint32_t frame, const char* label)
+	{
+		D3DLOCKED_RECT r[2];
+		for (int i = 0; i < 2; i++)
+			if (FAILED(s_device->GetRenderTargetData(s_image[i], s_sysmem[i])) || FAILED(s_sysmem[i]->LockRect(&r[i], nullptr, D3DLOCK_READONLY)))
+			{
+				if (i) s_sysmem[0]->UnlockRect();
+				spd::log()->error("[VR] image readback failed");
+				return;
+			}
+
+		uint32_t differ = 0, lit = 0;
+		int maxDelta = 0;
+		for (UINT y = 0; y < s_imageDesc.Height; y++)
+		{
+			const uint8_t* a = (const uint8_t*)r[0].pBits + y * r[0].Pitch;
+			const uint8_t* b = (const uint8_t*)r[1].pBits + y * r[1].Pitch;
+			for (UINT x = 0; x < s_imageDesc.Width; x++, a += 4, b += 4)
+			{
+				int d = 0;
+				for (int c = 0; c < 3; c++)
+					d = std::max(d, std::abs(a[c] - b[c]));
+				differ += d != 0;
+				maxDelta = std::max(maxDelta, d);
+				lit += (a[0] | a[1] | a[2]) > 8;
+			}
+		}
+		const double total = double(s_imageDesc.Width) * s_imageDesc.Height;
+		spd::log()->info("[VR] compare {} frame {} room {:#x}: {:.4f}% pixels differ, max delta {}, {:.1f}% of image lit",
+			label, frame, GlobalPtr() ? GlobalPtr()->curRoomId_4FAC : 0, 100.0 * differ / total, maxDelta, 100.0 * lit / total);
+
+		// Keep the latest images and the worst mismatch
+		static double worst = 0;
+		if (lit > total * 0.2)
+		{
+			const bool isWorst = differ / total > worst;
+			for (int i = 0; i < 2; i++)
+			{
+				const std::string suffix = std::string("_") + label + (i ? "_2.bmp" : "_1.bmp");
+				SaveBmp(("last" + suffix).c_str(), r[i]);
+				if (isWorst)
+					SaveBmp(("worst" + suffix).c_str(), r[i]);
+			}
+			if (isWorst)
+				worst = differ / total;
+		}
+		s_sysmem[0]->UnlockRect();
+		s_sysmem[1]->UnlockRect();
+	}
+
+	// The state GXCopyDisp leaves behind for the next frame
+	void ClearForReplay(IDirect3DSurface9* rt, IDirect3DSurface9* depth, D3DCOLOR color, float z)
+	{
+		s_device->SetRenderTarget(0, rt); // also resets the viewport to the whole target
+		s_device->SetDepthStencilSurface(depth);
+		DWORD scissor = 0;
+		s_device->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissor);
+		s_device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+		s_device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, color, z, 0);
+		s_device->SetRenderState(D3DRS_SCISSORTESTENABLE, scissor);
+	}
+
+	// Moves the eye sideways by eyeX game units: P' = P * T(-eyeX, 0, 0)
+	void PlayCommand(Command* cmd, float eyeX)
+	{
+		auto proj = (ProjectionCommand*)cmd;
+		if (eyeX == 0.0f || (void*)cmd->func != s_setProjection || proj->type != 0)
+		{
+			cmd->func(cmd);
+			return;
+		}
+		const float saved = proj->mtx[0][3];
+		proj->mtx[0][3] -= proj->mtx[0][0] * eyeX;
+		cmd->func(cmd);
+		proj->mtx[0][3] = saved;
+	}
+
+	void PlayPass(Queue* q, uint32_t end, int eye, float eyeX)
+	{
+		const bool first = eye == 0;
+		SwitchEye(eye);
+		auto& dests = s_history[eye].dests;
+		dests.clear();
+		size_t i = 0;
+		if (first)
+			s_copyTexHistory.clear();
+
+		for (uint32_t pos = 0; pos < end; i++)
+		{
+			auto cmd = (Command*)(q->data + pos);
+			pos += cmd->size;
+			q->readPos = pos;
+
+			if (first)
+				s_copyTexHistory.push_back(*s_pCopyTex);
+			else
+				*s_pCopyTex = s_copyTexHistory[i];
+
+			if (cmd->func && (first || !IsOneShot((void*)cmd->func)))
+			{
+				PlayCommand(cmd, eyeX);
+				if ((void*)cmd->func == s_copyTexCmd)
+				{
+					auto copy = (CopyTexCommand*)cmd;
+					if (copy->slot != 7 && copy->slot != 8 && copy->dest->id == -1) // 7 and 8 are per-frame textures
+						dests[copy->dest] = copy->dest->texture;
+				}
+			}
+		}
+	}
+
+	struct Stats
+	{
+		uint32_t frames = 0, commands = 0, splitQueues = 0, afterCopyDisp = 0, argsChanged = 0;
+		uint32_t maxBytes = 0, maxCommands = 0;
+		double passMs[2] = {}, maxPassMs[2] = {};
+		std::map<void*, uint32_t> histogram;
+		std::set<std::vector<float>> projections;
+		Clock::time_point start = Clock::now();
+	} s_stats;
+
+	double FreeAddressSpaceMB(double& largest)
+	{
+		double total = 0;
+		largest = 0;
+		MEMORY_BASIC_INFORMATION m;
+		for (char* p = nullptr; VirtualQuery(p, &m, sizeof(m)); p = (char*)m.BaseAddress + m.RegionSize)
+		{
+			if (m.State == MEM_FREE)
+			{
+				total += m.RegionSize / 1048576.0;
+				largest = std::max(largest, m.RegionSize / 1048576.0);
+			}
+			if ((char*)m.BaseAddress + m.RegionSize <= p)
+				break;
+		}
+		return total;
+	}
+
+	void LogStats()
+	{
+		const auto now = Clock::now();
+		const double ms = Ms(s_stats.start, now);
+		if (ms < 5000 || !s_stats.frames)
+			return;
+
+		double largest;
+		const double freeMB = FreeAddressSpaceMB(largest);
+		const uint32_t n = s_stats.frames;
+		spd::log()->info("[VR] room {:#x}: {:.1f} fps, queue max {} KB of 3072, commands avg {} max {}, queues without GXCopyDisp {}, commands after GXCopyDisp {}, distinct projections {}",
+			GlobalPtr() ? GlobalPtr()->curRoomId_4FAC : 0, n * 1000.0 / ms, s_stats.maxBytes / 1024, s_stats.commands / n, s_stats.maxCommands,
+			s_stats.splitQueues, s_stats.afterCopyDisp, s_stats.projections.size());
+		spd::log()->info("[VR]   address space free {:.0f} MB, largest block {:.0f} MB", freeMB, largest);
+		if (s_mode >= re4t::vr::ReplayTest::ZeroChange)
+			spd::log()->info("[VR]   CPU per pass: A avg {:.2f} max {:.2f} ms, B avg {:.2f} max {:.2f} ms; frames whose arguments changed during pass A: {}",
+				s_stats.passMs[0] / n, s_stats.maxPassMs[0], s_stats.passMs[1] / n, s_stats.maxPassMs[1], s_stats.argsChanged);
+
+		for (auto& p : s_stats.projections)
+			spd::log()->info("[VR]   projection type {} [{:.4f} {:.4f} {:.4f} {:.4f} | {:.6f} {:.4f}]", (int)p[0], p[1], p[2], p[3], p[4], p[5], p[6]);
+
+		std::vector<std::pair<uint32_t, void*>> top;
+		for (auto& h : s_stats.histogram)
+			top.push_back({ h.second, h.first });
+		std::sort(top.rbegin(), top.rend());
+		std::string line;
+		for (auto& t : top)
+			line += fmt::format(" {:x}:{:.1f}", (uintptr_t)t.second, double(t.first) / n);
+		spd::log()->info("[VR]   commands per frame:{}", line);
+
+		s_stats = Stats();
+	}
+
+	void __cdecl FrameBegin_hook()
+	{
+		FrameBegin_orig();
+
+		Queue* q = *s_ppQueue;
+		if (!q || *s_pDeviceLost || !s_device || !q->writePos)
+			return;
+
+		// Find where the frame ends
+		uint32_t end = 0, count = 0;
+		bool found = false;
+		while (end < q->writePos)
+		{
+			auto cmd = (Command*)(q->data + end);
+			if (cmd->size < sizeof(Command))
+			{
+				spd::log()->error("[VR] malformed command at {:#x}, leaving this frame alone", end);
+				return;
+			}
+			s_stats.histogram[(void*)cmd->func]++;
+			if ((void*)cmd->func == s_setProjection && s_stats.projections.size() < 24)
+			{
+				auto p = (ProjectionCommand*)cmd;
+				s_stats.projections.insert({ (float)p->type, p->mtx[0][0], p->mtx[1][1], p->mtx[0][p->type ? 3 : 2], p->mtx[1][p->type ? 3 : 2], p->mtx[2][2], p->mtx[2][3] });
+			}
+			if ((void*)cmd->func == s_copyDisp)
+			{
+				found = true;
+				break;
+			}
+			end += cmd->size;
+			count++;
+		}
+
+		if (found)
+		{
+			auto disp = (Command*)(q->data + end);
+			s_stats.afterCopyDisp += end + disp->size < q->writePos;
+		}
+		else
+			s_stats.splitQueues++;
+		s_stats.frames++;
+		s_stats.commands += count;
+		s_stats.maxCommands = std::max(s_stats.maxCommands, count);
+		s_stats.maxBytes = std::max(s_stats.maxBytes, q->writePos);
+
+		if (s_mode >= re4t::vr::ReplayTest::ZeroChange && found && end)
+		{
+			static uint32_t frame = 0;
+			frame++;
+			const bool compare = frame % 120 == 0;
+			const float eye = s_mode == re4t::vr::ReplayTest::EyeOffset ? 32.0f : 0.0f; // 64mm apart
+
+			IDirect3DSurface9* rt = nullptr;
+			IDirect3DSurface9* depth = nullptr;
+			D3DVIEWPORT9 viewport;
+			s_device->GetRenderTarget(0, &rt);
+			s_device->GetDepthStencilSurface(&depth);
+			s_device->GetViewport(&viewport);
+			const D3DCOLOR clearColor = *s_pClearColor;
+			const float clearZ = *s_pClearZ;
+
+			const uint64_t hash = compare ? Hash(q->data, end) : 0;
+			const auto t0 = Clock::now();
+			PlayPass(q, end, 0, -eye);
+			const auto t1 = Clock::now();
+			const CopyTexState copyTexEnd = *s_pCopyTex;
+			if (compare && Hash(q->data, end) != hash)
+				s_stats.argsChanged++;
+			const bool captured = compare && Capture(0);
+
+			ClearForReplay(rt, depth, clearColor, clearZ);
+			s_device->SetViewport(&viewport);
+
+			const auto t2 = Clock::now();
+			PlayPass(q, end, 1, eye);
+			const auto t3 = Clock::now();
+			*s_pCopyTex = copyTexEnd;
+			if (captured && Capture(1))
+				CompareImages(frame, "AB");
+
+			if (rt) rt->Release();
+			if (depth) depth->Release();
+
+			const double ms[2] = { Ms(t0, t1), Ms(t2, t3) };
+			for (int i = 0; i < 2; i++)
+			{
+				s_stats.passMs[i] += ms[i];
+				s_stats.maxPassMs[i] = std::max(s_stats.maxPassMs[i], ms[i]);
+			}
+			// q->readPos now points at GXCopyDisp; the game carries on from there
+		}
+
+		LogStats();
+	}
+}
+
+void re4t::vr::OnDeviceCreated(IDirect3DDevice9* device)
+{
+	s_device = device;
+}
+
+void re4t::vr::OnDeviceReset()
+{
+	ReleaseHistory();
+	ReleaseImages();
+}
+
+void re4t::vr::InitStereoReplay()
+{
+	s_mode = (ReplayTest)re4t::cfg->iVRReplayTest;
+	if (s_mode == ReplayTest::Off)
+		return;
+
+	auto begin = hook::pattern("E8 ? ? ? ? 8B 35 ? ? ? ? 8B 8E 00 00 30 00 8B 3D ? ? ? ? 3B 0D");
+	auto loop = hook::pattern("39 1D ? ? ? ? 74 41 8B 08 81 F9 ? ? ? ? 74 37 81 F9 ? ? ? ? 74 2F 81 F9 ? ? ? ? 74 27 81 F9 ? ? ? ? 74 1F 81 F9 ? ? ? ? 74 17 81 F9 ? ? ? ? 74 0F 81 F9 ? ? ? ? 74 07");
+	auto proj = hook::pattern("B9 10 00 00 00 C7 00 ? ? ? ? F3 A5 8B 4D 0C 5F 89 48 48 5E 5D C3");
+	auto copyTex = hook::pattern("0F B6 0D ? ? ? ? 8B 55 10 51 52");
+	auto slots = hook::pattern("8D 04 82 8D 3C 85 ? ? ? ? 85 FF 74 16 39 0C C5 ? ? ? ? 75 0D");
+	auto copyCmd = hook::pattern("89 48 08 8B 4D 10 C7 00 ? ? ? ? 88 50 0C 89 48 10 5D C3");
+	auto clear = hook::pattern("D9 05 ? ? ? ? 8B 08 8B 15 ? ? ? ? 57 51 D9 1C 24 52 6A 07");
+	for (size_t i = 0; i < proj.size(); i++)
+	{
+		auto cmd = *proj.get(i).get<void*>(7);
+		if (IsSetProjection((const uint8_t*)cmd))
+			s_setProjection = cmd;
+	}
+	if (begin.size() != 1 || loop.size() != 1 || !s_setProjection || copyTex.size() != 1 || clear.size() != 1 || slots.size() != 1 || copyCmd.size() != 1)
+	{
+		spd::log()->error("[VR] unsupported game version ({} {} {} {} {} {} {}), VR stays off", begin.size(), loop.size(), proj.size(), copyTex.size(), clear.size(), slots.size(), copyCmd.size());
+		return;
+	}
+
+	s_ppQueue = *begin.get(0).get<Queue**>(7);
+	s_pDeviceLost = *loop.get(0).get<int*>(2);
+	s_copyDisp = *loop.get(0).get<void*>(12);
+	for (int i = 0; i < 6; i++)
+		s_oneShot[i] = *loop.get(0).get<void*>(20 + i * 8);
+	s_pCopyTex = *copyTex.get(0).get<CopyTexState*>(3);
+	s_slotTextures = *slots.get(0).get<IDirect3DTexture9**>(6);
+	s_slotSizes = *slots.get(0).get<SlotSize*>(17);
+	s_copyTexCmd = *copyCmd.get(0).get<void*>(8);
+	s_pClearZ = *clear.get(0).get<float*>(2);
+	s_pClearColor = *clear.get(0).get<D3DCOLOR*>(10);
+
+	ReadCall(begin.get(0).get<uint32_t>(0), FrameBegin_orig);
+	InjectHook(begin.get(0).get<uint32_t>(0), FrameBegin_hook);
+	spd::log()->info("[VR] queue replay test mode {} active", (int)s_mode);
+}

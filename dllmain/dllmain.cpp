@@ -12,6 +12,7 @@
 #include "Trainer.h"
 #include "UI_DebugWindows.h"
 #include "../wrappers/wrappers.h"
+#include "VR/StereoReplay.h"
 
 HMODULE g_module_handle = nullptr;
 
@@ -111,6 +112,8 @@ void Init_Main()
 		re4t::init::ModExpansion();
 
 	re4t::init::MathReimpl();
+
+	re4t::vr::InitStereoReplay();
 
 	re4t::init::DebugDisplay();
 

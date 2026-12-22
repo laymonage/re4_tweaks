@@ -43,7 +43,7 @@ jobs:
 
       - name: Build ${{ matrix.build-type }}
         run: |
-          msbuild re4_tweaks.sln /p:Configuration=${{ matrix.build-type }} /p:PostBuildEventUseInBuild=false
+          msbuild re4_tweaks.sln /p:Configuration=${{ matrix.build-type }} /p:PostBuildEventUseInBuild=false /p:BuildVR=true
 
       - name: Create default configuration file
         shell: bash

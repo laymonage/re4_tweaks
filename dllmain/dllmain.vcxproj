@@ -16,6 +16,8 @@
     <RootNamespace>dllmain</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <ProjectName>dllmain</ProjectName>
+    <!-- Compiles in VR support, off by default. Turn it on with msbuild /p:BuildVR=true, or a BuildVR=true environment variable. -->
+    <BuildVR Condition="'$(BuildVR)'==''">false</BuildVR>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
@@ -307,6 +309,14 @@ echo | set /p dummyName=#define GIT_BRANCH ^"%VAR%^" &gt;&gt; gitparams.h</Comma
   </ItemGroup>
   <ItemGroup>
     <None Include="..\wrappers\x86.def" />
+  </ItemGroup>
+  <ItemDefinitionGroup Condition="'$(BuildVR)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>RE4T_VR;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup Condition="'$(BuildVR)'=='true'">
+    <ClCompile Include="VR\StereoReplay.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

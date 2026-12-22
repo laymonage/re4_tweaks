@@ -181,6 +181,7 @@ public:
 	bool bNeverHideCursor = false;
 	bool bUseDynamicFrametime = false;
 	bool bDisableFramelimiting = false;
+	int iVRReplayTest = 0;
 
 	float fdbg1 = 1.0f;
 	float fdbg2 = 1.0f;

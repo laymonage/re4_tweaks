@@ -4,6 +4,7 @@
 #include <imgui_impl_dx9.h>
 #include "Patches.h"
 #include "Settings.h"
+#include "VR/StereoReplay.h"
 
 static IDirect3D9* (WINAPI* orgDirect3DCreate9)(UINT SDKVersion);
 static IDirect3D9* WINAPI hook_Direct3DCreate9(UINT SDKVersion)
@@ -137,6 +138,7 @@ HRESULT hook_Direct3D9::CreateDevice(UINT Adapter, D3DDEVTYPE DeviceType, HWND h
 	}
 
 	*ppReturnedDeviceInterface = new hook_Direct3DDevice9(device);
+	re4t::vr::OnDeviceCreated(device);
 	return result;
 }
 
@@ -247,6 +249,7 @@ HRESULT hook_Direct3DDevice9::Reset(D3DPRESENT_PARAMETERS* pPresentationParamete
 		pPresentationParameters->PresentationInterval = D3DPRESENT_INTERVAL_ONE;
 
 	ImGui_ImplDX9_InvalidateDeviceObjects(); // Reset ImGui objects to prevent freezing
+	re4t::vr::OnDeviceReset();
 
 	HRESULT hr = m_direct3DDevice9->Reset(pPresentationParameters);
 
