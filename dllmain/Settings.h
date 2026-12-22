@@ -185,6 +185,8 @@ public:
 
 	// VR
 	bool bVREnabled = false;
+	int iVRRenderWidth = 0;
+	int iVRRenderHeight = 0;
 
 	float fdbg1 = 1.0f;
 	float fdbg2 = 1.0f;

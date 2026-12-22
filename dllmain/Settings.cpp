@@ -324,6 +324,8 @@ void ReadSettingsIni(std::wstring ini_path, setType type)
 
 		// VR
 		re4t::cfg->bVREnabled = ini.getBool("VR", "Enabled", re4t::cfg->bVREnabled);
+		re4t::cfg->iVRRenderWidth = std::clamp(ini.getInt("VR", "RenderWidth", re4t::cfg->iVRRenderWidth), 0, 8192);
+		re4t::cfg->iVRRenderHeight = std::clamp(ini.getInt("VR", "RenderHeight", re4t::cfg->iVRRenderHeight), 0, 8192);
 
 		// DEBUG
 		re4t::cfg->bVerboseLog = ini.getBool("DEBUG", "VerboseLog", re4t::cfg->bVerboseLog);

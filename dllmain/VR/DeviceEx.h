@@ -13,6 +13,9 @@ namespace re4t::vr
 	HRESULT CreateDeviceEx(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, HWND focusWindow, DWORD flags, D3DPRESENT_PARAMETERS* params, IDirect3DDevice9** device);
 	bool IsDeviceEx();
 
+	// The game renders at the headset's resolution, so its window can't be the same size as the image
+	void FitWindow(int& width, int& height);
+
 	void ConvertManagedBuffer(D3DPOOL& pool);
 	void ConvertManagedTexture(D3DPOOL& pool, DWORD& usage, UINT width, UINT height, UINT levels, D3DFORMAT format);
 #else
@@ -20,6 +23,7 @@ namespace re4t::vr
 	inline IDirect3D9* CreateD3D9(UINT) { return nullptr; }
 	inline HRESULT CreateDeviceEx(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*, IDirect3DDevice9**) { return E_NOTIMPL; }
 	inline bool IsDeviceEx() { return false; }
+	inline void FitWindow(int&, int&) {}
 	inline void ConvertManagedBuffer(D3DPOOL&) {}
 	inline void ConvertManagedTexture(D3DPOOL&, DWORD&, UINT, UINT, UINT, D3DFORMAT) {}
 #endif

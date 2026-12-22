@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include "../dllmain.h"
 #include "../Settings.h"
@@ -26,6 +27,23 @@ namespace
 	{
 		return LoadFromFile_orig(device, file, width, height, mips, usage, format, TexturePool(pool), filter, mipFilter, colorKey, info, palette, texture);
 	}
+
+	char(__cdecl* GetDisplayMode_orig)(int width, int height, D3DDISPLAYMODE* mode);
+
+	// Only the call made at startup is hooked. The game would pick the closest mode the monitor supports.
+	char __cdecl GetStartupDisplayMode_hook(int width, int height, D3DDISPLAYMODE* mode)
+	{
+		char ret = GetDisplayMode_orig(width, height, mode);
+		if (ret)
+		{
+			mode->Width = re4t::cfg->iVRRenderWidth;
+			mode->Height = re4t::cfg->iVRRenderHeight;
+			spd::log()->info("[VR] rendering at {}x{}", mode->Width, mode->Height);
+		}
+		return ret;
+	}
+
+	bool HasRenderSize() { return re4t::cfg->bVREnabled && re4t::cfg->iVRRenderWidth && re4t::cfg->iVRRenderHeight; }
 
 	template <typename T>
 	bool HookImport(const char* name, T hook, T& orig)
@@ -70,7 +88,24 @@ void re4t::vr::InitDeviceEx()
 	{
 		spd::log()->error("[VR] D3DX imports not found, VR stays off");
 		re4t::cfg->bVREnabled = false;
+		return;
 	}
+
+	if (HasRenderSize())
+	{
+		auto pattern = hook::pattern("8B 85 ? ? ? ? 8B 8D ? ? ? ? 8D 95 ? ? ? ? 52 50 51 E8 ? ? ? ? 83 C4");
+		ReadCall(pattern.count(1).get(0).get<uint32_t>(21), GetDisplayMode_orig);
+		InjectHook(pattern.count(1).get(0).get<uint32_t>(21), GetStartupDisplayMode_hook);
+	}
+}
+
+void re4t::vr::FitWindow(int& width, int& height)
+{
+	if (!HasRenderSize() || width <= 0 || height <= 0)
+		return;
+	const float scale = std::min({ 1.0f, 0.8f * GetSystemMetrics(SM_CXSCREEN) / width, 0.8f * GetSystemMetrics(SM_CYSCREEN) / height });
+	width = int(width * scale);
+	height = int(height * scale);
 }
 
 IDirect3D9* re4t::vr::CreateD3D9(UINT sdkVersion)

@@ -4,6 +4,7 @@
 #include "input.hpp"
 #include "Game.h"
 #include "ConsoleWnd.h"
+#include "VR/DeviceEx.h"
 #include <iniReader.h>
 
 HWND hWindow;
@@ -144,8 +145,8 @@ LRESULT CALLBACK WndProc_hook(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam
 			}
 
 			// Resize game's resolution
-			if (curSizeX != *bio4::g_D3D::Width_1 ||
-				curSizeY != *bio4::g_D3D::Height_1)
+			if (!re4t::vr::IsDeviceEx() && (curSizeX != *bio4::g_D3D::Width_1 ||
+				curSizeY != *bio4::g_D3D::Height_1))
 			{
 				bio4::D3D_SetupResolution(curSizeX, curSizeY);
 				bio4::ScreenReSize(0x200, 0x1C0);
@@ -197,6 +198,8 @@ HWND __stdcall CreateWindowExA_Hook(DWORD dwExStyle, LPCSTR lpClassName, LPCSTR 
 {
 	// Perform LAA check/prompt before game window has a chance to be created
 	LAACheck();
+
+	re4t::vr::FitWindow(nWidth, nHeight);
 
 	hWindow = CreateWindowExA(dwExStyle, lpClassName, lpWindowName, 0, 0, 0, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
 	
@@ -260,6 +263,8 @@ BOOL __stdcall SetWindowPos_Hook(HWND hWnd, HWND hWndInsertAfter, int X, int Y, 
 			WindowY = rect.top;
 	}
 
+	re4t::vr::FitWindow(cx, cy);
+
 	return SetWindowPos(hWnd, hWndInsertAfter, WindowX, WindowY, cx, cy, uFlags);
 }
 
@@ -285,6 +290,8 @@ BOOL __stdcall MoveWindow_Hook(HWND hWnd, int X, int Y, int nWidth, int nHeight,
 		else
 			WindowY = rect.top;
 	}
+
+	re4t::vr::FitWindow(nWidth, nHeight);
 
 	return MoveWindow(hWnd, WindowX, WindowY, nWidth, nHeight, bRepaint);
 }
