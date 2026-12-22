@@ -77,3 +77,19 @@ Village, HD Project, both eyes drawn every frame.
 `FixDisplayMode` replaces any resolution the monitor doesn't support, so the headset's size has to come from `RenderWidth`/`RenderHeight` in `[VR]`, not from the game's `config.ini`.
 
 The bridge test passed on the Steam Frame: 1800 frames in 15 s, eye separation 64.8 mm, field of view about 110 x 110 degrees per eye.
+
+## M1 progress: stereo path (2026-12-22)
+
+How a frame reaches the headset:
+
+1. `CameraMove` (game thread): `VRCamera` adds the predicted head pose to the game camera, widens the culling volume, and tags the projection matrix (element [3][0]) with the view's index. The game's own camera is put back before its next update.
+2. Render thread: `StereoReplay` finds the tag. Tagged frames are played once per eye with that view. Untagged frames (cutscenes, menus, loading) are played once and go to a virtual screen.
+3. `XRSession` thread: submits the newest finished images at the headset's rate.
+
+- The game scales its 448-line screen by width only (`g_rateHeight`) and shows lines 56-392. Stereo frames use `height / 448` to fill the eye.
+- Everything recorded after `GXDoPostProcess` is 2D and is moved onto a panel 2 m away, clipped to the visible lines. Exception: projections with a depth range of 10000 or more (fades, filters).
+- `DBG_CINESCO_OFF` hides the letterbox bars.
+
+Tested with the simulated headset (`VRReplayTest = 4`) at 3920x3920 in r101: gameplay, HUD, radio call, options menu. 55.9-57.5 fps with the options menu open over the world, including image readbacks. **Not yet tested in a real headset from inside the game.**
+
+Known gaps: the world stops following the head while the options menu is open; motion blur is not handled; screen effects that sample the frame using the camera's projection may be misaligned; world scale (1000 units per metre) is unconfirmed.
