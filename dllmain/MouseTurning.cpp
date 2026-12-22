@@ -260,12 +260,13 @@ void re4t::init::MouseTurning()
 	{
 		void operator()(injector::reg_pack& regs)
 		{
-			regs.ebp = *(int32_t*)(regs.esp);
-			*(int32_t*)(regs.esp) -= 0x8;
+			// Code we replaced
+			regs.esi = *(uint32_t*)(regs.ebp + 8);
+			regs.ebx = 0;
 
 			MouseTurn();
 		}
-	}; injector::MakeInline<TurnHookWalk>(pattern.count(1).get(0).get<uint32_t>(0), pattern.count(1).get(0).get<uint32_t>(5));
+	}; injector::MakeInline<TurnHookWalk>(pattern.count(1).get(0).get<uint32_t>(7), pattern.count(1).get(0).get<uint32_t>(12));
 
 	// pl_R1_Run
 	pattern = hook::pattern("8B EC 83 EC ? 53 56 8B 75 ? 0F B6 86 ? ? ? ? 33 DB");
@@ -273,12 +274,13 @@ void re4t::init::MouseTurning()
 	{
 		void operator()(injector::reg_pack& regs)
 		{
-			regs.ebp = *(int32_t*)(regs.esp);
-			*(int32_t*)(regs.esp) -= 0x8;
+			// Code we replaced
+			regs.esi = *(uint32_t*)(regs.ebp + 8);
+			regs.eax = *(uint8_t*)(regs.esi + 0xFE);
 
 			MouseTurn(2.5f);
 		}
-	}; injector::MakeInline<TurnHookRun>(pattern.count(1).get(0).get<uint32_t>(0), pattern.count(1).get(0).get<uint32_t>(5));
+	}; injector::MakeInline<TurnHookRun>(pattern.count(1).get(0).get<uint32_t>(7), pattern.count(1).get(0).get<uint32_t>(17));
 
 	// pl_R1_Back
 	pattern = hook::pattern("83 3D ? ? ? ? ? 75 ? D9 05 ? ? ? ? 8B 8E ? ? ? ? 83 EC ? D9");
