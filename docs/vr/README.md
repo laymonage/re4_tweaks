@@ -100,4 +100,13 @@ OpenXR must not be started while the graphics device is being created: loading t
 
 `CameraMove` doesn't run while the game is paused, so a hook on the main loop's `TaskScheduler` call applies the head pose in that case.
 
-During item pickups the game sets `STA_SUSPEND`: `ModelTrans` draws no models and a still picture of the world is shown. `VRCamera` keeps the last view while the flag is set; otherwise the picture is submitted with new head poses and sticks to the player's face.
+### Item pickups
+
+`sceAtGetItem` (0x6BB720) copies the screen once, hides the world (`Flags_DISP`, `STA_SUSPEND`), loads a light environment for the item and draws the copy behind it. One flat copy can't work for two eyes and a moving head: showing it with the current head pose drags the room along with the head, and holding the old pose leaves cut-off edges and mismatched eyes. `VRCamera` keeps drawing the world instead:
+
+- `Trans` and `Render` run with the display flags and lights from before the pickup. The game's logic keeps its own.
+- The copy (`ItemExamine::Ot::drawBuffer`) only writes depth, so the item stays in front. The item's lights are put back at that point.
+- `EspTrans` only draws the item's effects while `STA_ITEM_GET` is set, so it runs a second time for the others.
+- `DPF_FILTER` is also read by the render thread, so it is changed once and not switched back and forth.
+
+`STA_SUSPEND` is also set when enemies grab the player, so it must not be used to freeze the view.
