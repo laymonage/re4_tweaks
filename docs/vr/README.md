@@ -87,13 +87,15 @@ How a frame reaches the headset:
 3. `XRSession` thread: submits the newest finished images at the headset's rate.
 
 - The game scales its 448-line screen by width only (`g_rateHeight`) and shows lines 56-392. In the headset every frame uses `height / 448`, because the screen filters break when the image is taller than 4:3. The game thread saves and restores this value around its shadow pass, so the saved copies have to be set as well (r206 was squashed to 3/4 height otherwise).
-- Everything recorded after `GXDoPostProcess` is 2D and is moved onto a panel 2 m away, clipped to the visible lines. Exception: projections with a depth range of 10000 or more (fades, filters).
+- Everything recorded after `GXDoPostProcess` is 2D and is moved onto a panel 2.5 m away, clipped to the visible lines. The panel stays put in the room and only follows once the player looks or steps well away from it: head-locked text (item pickups) caused dizziness. Exception: projections with a depth range of 10000 or more (fades, filters).
 - `DBG_CINESCO_OFF` hides the letterbox bars.
 
 Tested with the simulated headset (`VRReplayTest = 4`) at 3920x3920 in r101: gameplay, HUD, radio call, options menu. 55.9-57.5 fps with the options menu open over the world, including image readbacks. Then tested on the Steam Frame: depth, scale and head tracking are right in most rooms.
 
-Known gaps: the world stops following the head while the options menu is open; motion blur is not handled; screen effects that sample the frame using the camera's projection may be misaligned; world scale is 1000 units per metre, which looked right in the headset.
+Known gaps: motion blur is not handled; screen effects that sample the frame using the camera's projection may be misaligned; world scale is 1000 units per metre, which looked right in the headset.
 
 Speed on an RTX 4070 Ti SUPER in r101, in the headset: 46-50 images per second with 8x antialiasing, 60 with 4x.
 
 OpenXR must not be started while the graphics device is being created: loading the runtime then can deadlock with the driver. `StereoReplay` starts it after 60 frames.
+
+`CameraMove` doesn't run while the game is paused, so a hook on the main loop's `TaskScheduler` call applies the head pose in that case.
