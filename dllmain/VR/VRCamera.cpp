@@ -323,7 +323,7 @@ namespace
 			player->ang_A0.y = s_headYaw;
 			player->r_no_1_FD = Idle;
 			player->r_no_2_FE = player->r_no_3_FF = 0;
-			s_playerFuncs[Idle](player);
+			player->m_BbtnCnt_54A = 0; // the same button press counts for two frames, and would turn back again
 		}
 		else
 			MovePlayer(player, s_playerFuncs[State]);
