@@ -112,6 +112,7 @@ namespace
 	// First person. Directions are the game's: forward is (sin, cos), and turning left increases them.
 	float s_roomYaw = 0;       // which way s_centre faces in the game's world
 	float s_headYaw = 0;       // which way the player looks
+	float s_headPitch = 0;     // up is positive
 	float s_headTurn = 0;      // how far the head turned since the last frame
 	bool s_align = true;       // face the way the character does, after the game's own camera or a jump to another place
 	View s_view;               // this frame's head pose
@@ -239,6 +240,7 @@ namespace
 		const float yaw = WrapAngle(s_roomYaw + GetYaw(relative));
 		s_headTurn = WrapAngle(yaw - s_headYaw);
 		s_headYaw = yaw;
+		s_headPitch = std::asin(std::clamp(Rotate(relative, { 0, 0, -1 }).y, -1.0f, 1.0f));
 		s_steering = true;
 
 		if (!isController() && !re4t::cfg->iVRReplayTest)
@@ -316,12 +318,34 @@ namespace
 		FollowPlayer(player);
 	}
 
+	// How far the character's arms are raised, from -1 to 1
+	struct AimHeight
+	{
+		float current, target, delay;
+	}* s_aimHeight;
+
 	// The gun turns with the head and with the stick. The view only starts to turn when the stick has moved the gun well to
 	// the side.
 	void AimPlayer(cPlayer* player, PlayerFunc move)
 	{
 		player->ang_A0.y = WrapAngle(player->ang_A0.y + s_headTurn);
+
+		static float stickHeight = 0;
+		static uint32_t lastFrame = 0;
+		const uint32_t frame = GlobalPtr()->frameCounter_530C;
+		if (frame - lastFrame > 2)
+			stickHeight = 0;
+		lastFrame = frame;
+		constexpr float Highest = 1.24f, Lowest = 1.06f; // measured angles of the gun at 1 and -1
+		const float headHeight = s_headPitch / (s_headPitch > 0 ? Highest : Lowest);
+		const float height = std::clamp(headHeight + stickHeight, -1.0f, 1.0f);
+		s_aimHeight->current = s_aimHeight->target = height;
+		player->Wep_7D8->m_CenterX_28 = height * 1.5707964f; // the gun sways around this
+
 		move(player);
+		constexpr int UpOrDown = 0xC; // direction buttons
+		if (JoyPtr()[0].leftStick_Y_4 || ((int)JoyPtr()[0].on_14 & UpOrDown)) // the gun also sways by itself
+			stickHeight = std::clamp(stickHeight + s_aimHeight->target - height, -1.0f - headHeight, 1.0f - headHeight);
 		constexpr float Free = 0.6f;
 		const float side = WrapAngle(player->ang_A0.y - s_headYaw);
 		if (std::abs(side) > Free)
@@ -753,16 +777,18 @@ bool re4t::vr::InitCamera()
 	auto effects = hook::pattern("F7 40 58 00 00 00 04 8B 88 ? ? ? ? 89 4D FC 75 0A E8");
 	auto loadScreen = hook::pattern("A1 ? ? ? ? 8B F0 85 C0 74 14 8D 88");
 	auto playerFuncs = hook::pattern("0F B6 90 FD 00 00 00 C6 80 70 05 00 00 00 50 8B 04 95 ? ? ? ? FF D0 83 C4 04 5D C3");
+	auto aimHeight = hook::pattern("D9 05 ? ? ? ? 56 D9 55 FC 51 D9 05");
 	auto effectSystem = hook::pattern("8B 3D ? ? ? ? 89 7D D4 85 FF 75 11");
 	if (start.size() != 1 || end.size() != 1 || tasks.size() != 1 || trans.size() != 1 || render.size() != 1 ||
 		pickup.size() != 1 || picture.size() != 1 || scale.size() != 1 || effects.size() != 1 || effectSystem.size() != 1 ||
-		loadScreen.size() != 1 || playerFuncs.size() != 1)
+		loadScreen.size() != 1 || playerFuncs.size() != 1 || aimHeight.size() != 1)
 	{
-		spd::log()->error("[VR] camera code not found ({} {} {} {} {} {} {} {} {} {} {} {}), VR stays off", start.size(), end.size(), tasks.size(),
+		spd::log()->error("[VR] camera code not found ({} {} {} {} {} {} {} {} {} {} {} {} {}), VR stays off", start.size(), end.size(), tasks.size(),
 			trans.size(), render.size(), pickup.size(), picture.size(), scale.size(),
-			effects.size(), effectSystem.size(), loadScreen.size(), playerFuncs.size());
+			effects.size(), effectSystem.size(), loadScreen.size(), playerFuncs.size(), aimHeight.size());
 		return false;
 	}
+	s_aimHeight = *aimHeight.get(0).get<AimHeight*>(2);
 	s_loadScreen = *loadScreen.get(0).get<void**>(1);
 	PlayerFunc* const functions = *playerFuncs.get(0).get<PlayerFunc*>(18);
 	const std::pair<PlayerState, PlayerFunc> hooks[] = { { Idle, PlayerState_hook<Idle> }, { Walk, PlayerState_hook<Walk> },
