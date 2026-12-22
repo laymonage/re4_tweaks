@@ -481,19 +481,32 @@ namespace
 				memcpy(positions[cmd->id / 3], cmd->mtx, sizeof(cmd->mtx));
 		}
 
-		// Such a matrix is C_MTXLightPerspective * position. Anything else is left alone.
+		// Such a matrix is C_MTXLightPerspective * position. Anything else is left alone. Some effects add an offset to the
+		// centre of the copy (0.5, 0.5).
 		bool Fix(MatrixCommand* cmd, const EyeView& e) const
 		{
 			auto& m = cmd->mtx;
+			float centreX, centreY;
 			const auto matches = [&](const float(&p)[3][4]) {
+				int largest = 0;
+				for (int c = 1; c < 3; c++)
+					if (std::abs(p[2][c]) > std::abs(p[2][largest]))
+						largest = c;
+				if (std::abs(p[2][largest]) < 0.001f)
+					return false;
+				centreX = -(m[0][largest] - 0.5f * cameraX * p[0][largest]) / p[2][largest];
+				centreY = -(m[1][largest] + 0.5f * cameraY * p[1][largest]) / p[2][largest];
+				if (std::abs(centreX - 0.5f) > 0.4f || std::abs(centreY - 0.5f) > 0.4f)
+					return false;
+
 				float size = 0, error = 0;
 				for (int c = 0; c < 4; c++)
 				{
 					const float w = -p[2][c];
 					const float scale = c == 3 ? 0.001f : 1.0f; // units to about metres
 					size += std::abs(m[2][c]) * scale;
-					error += (std::abs(m[2][c] - w) + std::abs(m[0][c] - (0.5f * cameraX * p[0][c] + 0.5f * w)) +
-						std::abs(m[1][c] - (-0.5f * cameraY * p[1][c] + 0.5f * w))) * scale;
+					error += (std::abs(m[2][c] - w) + std::abs(m[0][c] - (0.5f * cameraX * p[0][c] + centreX * w)) +
+						std::abs(m[1][c] - (-0.5f * cameraY * p[1][c] + centreY * w))) * scale;
 				}
 				return size > 0.1f && error < size * 0.01f;
 			};
@@ -506,8 +519,8 @@ namespace
 				for (int c = 0; c < 4; c++)
 				{
 					const float w = -p[2][c];
-					m[0][c] = 0.5f * (e.x * p[0][c] + e.shiftX * p[2][c]) + 0.5f * w;
-					m[1][c] = -0.5f * (e.y * p[1][c] + e.shiftY * p[2][c]) + 0.5f * w;
+					m[0][c] = 0.5f * (e.x * p[0][c] + e.shiftX * p[2][c]) + centreX * w;
+					m[1][c] = -0.5f * (e.y * p[1][c] + e.shiftY * p[2][c]) + centreY * w;
 				}
 				m[0][3] -= 0.5f * e.x * e.eyeX;
 				return true;
