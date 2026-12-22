@@ -663,6 +663,7 @@ void re4t::vr::LocateHands(Hand (&hands)[2])
 	hands[1].aim.orientation = XrQuaternionf{ 0, std::sin(yaw / 2), 0, std::cos(yaw / 2) } * XrQuaternionf{ std::sin(pitch / 2), 0, 0, std::cos(pitch / 2) };
 	hands[1].aim.position = { 0.2f, -0.3f, -0.4f };
 	hands[1].grip = hands[1].aim;
+	hands[0].stick.y = GetTickCount64() / 4000 % 2 ? 0.8f : 0.0f; // walks forward now and then
 }
 
 bool re4t::vr::TakeRecentred()

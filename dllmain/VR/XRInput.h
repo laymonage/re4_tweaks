@@ -28,6 +28,9 @@ namespace re4t::vr
 	bool AttachActions(XrSession session);
 	void SyncActions();
 
+	// Adds the motion controllers to the game's gamepad
+	bool InitGamepad();
+
 	// left (0), right (1)
 	void ReadHands(XrSpace space, XrTime time, Hand (&hands)[2]);
 }

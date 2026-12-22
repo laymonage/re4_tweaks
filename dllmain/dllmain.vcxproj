@@ -325,6 +325,7 @@ echo | set /p dummyName=#define GIT_BRANCH ^"%VAR%^" &gt;&gt; gitparams.h</Comma
     <ClCompile Include="VR\DeviceEx.cpp" />
     <ClCompile Include="VR\StereoReplay.cpp" />
     <ClCompile Include="VR\VRCamera.cpp" />
+    <ClCompile Include="VR\VRGamepad.cpp" />
     <ClCompile Include="VR\XRInput.cpp" />
     <ClCompile Include="VR\XRSession.cpp" />
   </ItemGroup>

@@ -14,6 +14,7 @@
 #include "VRCamera.h"
 #include "VRMath.h"
 #include "XRSession.h"
+#include "XRInput.h"
 
 // The game thread records GX calls into a queue; GX_RenderThread swaps the two queues and plays the finished one.
 // We hook the last call made before that playback loop. Whatever part of the queue we play ourselves is skipped by the
@@ -985,6 +986,8 @@ void re4t::vr::InitStereoReplay()
 				save.size(), configureCall != nullptr, light.size(), posMtx.size(), texMtx.size(), indirect.size());
 			return;
 		}
+		if (re4t::cfg->bVRMotionControllers && !re4t::vr::InitGamepad())
+			spd::log()->error("[VR] can't add the motion controllers to the game's gamepad");
 		s_loadPosMtx = *posMtx.get(1).get<void*>(32);
 		s_setIndirectMtx = *indirect.get(0).get<void*>(2);
 		s_loadTexMtx = *texMtx.get(0).get<void*>(2);
