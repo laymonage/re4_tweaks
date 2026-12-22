@@ -1,0 +1,54 @@
+# VR port notes
+
+Target: `bio4.exe` 1.1.0 (Steam), sha256 `dd227815...bbd9e0`, x86, D3D9. Work happens on the `vr` branch; VR is off by default.
+
+## Decisions
+
+| Decision | Evidence |
+|---|---|
+| Transport is D3D9Ex -> D3D11 shared textures, with `D3DPOOL_MANAGED` emulated by our device wrapper | `tools/xr_bridge_test`: 40/40 readbacks correct. 120 HD-sized DXT5 textures used 0 MB of address space, against 652 MB for the game's current path and 1153 MB for 9On12. Textures survived `Reset` |
+| Stereo replays the recorded GX queue once per eye | See M0 results |
+| Eye offset is applied to `GXSetProjection`'s recorded matrix | `GXSetProjection_Impl` copies all 16 values (depth terms are remapped), so `P * T(-eye)` works without touching any model matrix |
+
+## Address registry (1.1.0, base 0x400000)
+
+Shipped code finds these by signature; the addresses are for reference only.
+
+| What | Address |
+|---|---|
+| `GX_RenderThread` | 0x955200 |
+| Call replaced by our hook (frame begin 0x93A0B0) | 0x955471 |
+| Queue being played, pointer | 0x11D1A38 |
+| Queue layout | data 0x300000 bytes, then read offset, write offset, count |
+| Command layout | function pointer, u16 size, arguments from +8 |
+| `GXCopyDisp` command (composite, present, cleanup) | 0x953700 |
+| `GXSetProjection` command | 0x953FC0 |
+| Per-frame `GXCopyTex` set / counters | 0x10ECB89 / 0x10ECB8A, 0x10ECB8B |
+| Copy clear colour / depth | 0xC7D870 / 0xC7D874 |
+| `CameraMove` | 0x59F410 |
+| `cObjWep::drawLaserSight` | 0x73EA60 |
+
+## Test tools
+
+- `tools/xr_bridge_test`: `build.bat`, then `classic`, `ex`, `on12`, `xrprobe` or `xr [seconds]`.
+- `VRReplayTest` in the `[DEBUG]` section of `dinput8.ini`: 1 = queue statistics, 2 = replay unchanged and compare, 3 = replay from two eyes.
+
+## M0 results (2026-12-22)
+
+RTX 4070 Ti SUPER, HD Project, 1600x900.
+
+- **Queue size:** up to about 1.4 MB of 3 MB in the village (up to ~63,000 commands per frame). Frames split across queues appear only while loading.
+- **Projection:** one perspective projection per gameplay frame; everything else is orthographic.
+- **Cost:** 60 fps held with every frame played twice, about 5 ms of render-thread CPU per pass. GPU cost at headset resolution is not measured yet.
+- **Arguments:** no frame's recorded arguments changed during playback (checked by hash every 120 frames).
+- **Unchanged replay:** identical when the picture is still. In motion it first differed by up to 84% of pixels, because `GXCopyTex` keeps 24 screen-copy slots across frames and the filters blend the previous image from them. With one set of slots per eye this fell to 0.03% or less (max delta 11 of 255). The source of that remainder is not identified.
+- **Eye offset:** disparity is larger for near objects, as expected.
+- **Address space:** about 1.8 GB free in the village on the plain D3D9 device.
+
+Open:
+
+- `xr` mode of the bridge test needs a connected headset. Without one the runtime refuses with `WirelessHmdNotConnected`.
+- The gameplay HUD and the radio, manual and game-over screens draw with the perspective projection, so they shift with the eye offset. They need the panel path.
+- Motion blur is applied in `GXCopyDisp`, outside the replayed part.
+
+Test launch: `bio4.exe -load 1 -room r101`. `-room r101` alone starts a new game, with the intro and the manual.
