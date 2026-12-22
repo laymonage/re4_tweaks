@@ -171,6 +171,39 @@ namespace
 		SetEyeOffset(s_view, offset);
 	}
 
+	// When the player really steps away from the character, the body follows. The game's collision checks can hold it back,
+	// so how far the room moves with it is only known once the game is done with the character.
+	struct
+	{
+		bool active = false;
+		Vec from;
+		float x, z, length; // direction
+	} s_follow;
+
+	void FollowPlayer(cPlayer* player)
+	{
+		constexpr float Slack = 40, MaxStep = 100;
+		const XrVector3f eye = GetEyeOffset(s_view);
+		const float x = eye.x - std::sin(s_headYaw) * EyeForward, z = eye.z - std::cos(s_headYaw) * EyeForward;
+		const float away = std::hypot(x, z);
+		if (away <= Slack)
+			return;
+		s_follow = { true, player->pos_94, x / away, z / away, std::min(away - Slack, MaxStep) };
+		player->pos_94.x += s_follow.x * s_follow.length;
+		player->pos_94.z += s_follow.z * s_follow.length;
+	}
+
+	void FinishFollowing()
+	{
+		if (!s_follow.active)
+			return;
+		s_follow.active = false;
+		const Vec pos = PlayerPtr()->pos_94;
+		const float moved = std::clamp((pos.x - s_follow.from.x) * s_follow.x + (pos.z - s_follow.from.z) * s_follow.z, 0.0f, s_follow.length);
+		const XrVector3f eye = GetEyeOffset(s_view);
+		SetEyeOffset(s_view, { eye.x - s_follow.x * moved, 0, eye.z - s_follow.z * moved });
+	}
+
 	// Position the player's room is centred on
 	Vec GetBodyView()
 	{
@@ -280,20 +313,7 @@ namespace
 			player->pos_94.x = before.x + std::sin(s_headYaw - direction) * length;
 			player->pos_94.z = before.z + std::cos(s_headYaw - direction) * length;
 		}
-
-		// The body follows when the player really steps away from it. The game's collision checks come later, so walls hold it
-		// back, and the view with it.
-		constexpr float Reach = 250, MaxStep = 100;
-		const XrVector3f eye = GetEyeOffset(s_view);
-		const float awayX = eye.x - std::sin(s_headYaw) * EyeForward, awayZ = eye.z - std::cos(s_headYaw) * EyeForward;
-		const float away = std::hypot(awayX, awayZ);
-		if (away > Reach)
-		{
-			const float step = std::min(away - Reach, MaxStep) / away;
-			player->pos_94.x += awayX * step;
-			player->pos_94.z += awayZ * step;
-			SetEyeOffset(s_view, { eye.x - awayX * step, 0, eye.z - awayZ * step });
-		}
+		FollowPlayer(player);
 	}
 
 	// The gun turns with the head and with the stick. The view only starts to turn when the stick has moved the gun well to
@@ -306,6 +326,7 @@ namespace
 		const float side = WrapAngle(player->ang_A0.y - s_headYaw);
 		if (std::abs(side) > Free)
 			TurnRoom(side - std::copysign(Free, side));
+		FollowPlayer(player);
 	}
 
 	template<int State>
@@ -596,7 +617,9 @@ namespace
 			lastFeet = feet;
 			if (s_align)
 				Centre(view, PlayerPtr()->ang_A0.y, false);
-			s_align = false;
+			else
+				FinishFollowing();
+			s_follow.active = s_align = false;
 			eye = GetBodyView();
 			sinYaw = -std::sin(s_roomYaw);
 			cosYaw = -std::cos(s_roomYaw);
