@@ -609,7 +609,8 @@ bool re4t::vr::LocateView(View& view)
 	const float yaw = 0.52f * std::sin(GetTickCount64() / 2000.0f);
 	const float pitch = -0.4f + 0.6f * std::cos(GetTickCount64() / 3100.0f);
 	view.head.orientation = XrQuaternionf{ 0, std::sin(yaw / 2), 0, std::cos(yaw / 2) } * XrQuaternionf{ std::sin(pitch / 2), 0, 0, std::cos(pitch / 2) };
-	view.head.position = { 0, 0, 0 };
+	const float walk = GetTickCount64() / 2500.0f; // around a circle of 30 cm
+	view.head.position = { 0.3f * std::cos(walk), 0, 0.3f * std::sin(walk) };
 	view.eyeX[0] = -0.0324f;
 	view.eyeX[1] = 0.0324f;
 	view.fov[0] = { -1.030f, 0.881f, 0.860f, -1.051f };
