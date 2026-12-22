@@ -138,3 +138,5 @@ Used while the player is in control, and for the animations that keep the game's
 Checked with the simulated headset: walking and running in all directions (the steps match the stick to within a few degrees and the body follows the head to within 2), quick turn, stepping around, aiming up and down, a camera pan, heat haze in r111, the r206 cutscene, pause menu, load screen and back, scope camera and back. Not checked there: the fade, recentring with the headset's button, ladders, `CinemaActions`, `Esp18` haze, and whether splashes still show their outline. Only Leon has been tried.
 
 Item pickups were confirmed comfortable in the headset.
+
+Motion controllers (`MotionControllers`, off by default): `XRInput` reads them, `VRGamepad` adds them to the game's first XInput pad, and the right one's aim pose points the gun (`AimPlayer`). Shots still start at the character's gun, not at the hand. Checked only with a simulated hand; the input paths were accepted by SteamVR.
