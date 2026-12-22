@@ -254,11 +254,18 @@ namespace
 		s_steering = false;
 		if (!s_changed || !IsFirstPerson() || s_align || !LocateView(s_view))
 			return;
+		// The poses can already have jumped before the headset tells us, so use the direction from a moment earlier
+		static float yaws[20] = {};
+		static uint32_t next = 0;
 		if (TakeRecentred())
-			Centre(s_view, s_headYaw, true);
+		{
+			Centre(s_view, yaws[next % std::size(yaws)], true);
+			std::fill(std::begin(yaws), std::end(yaws), s_headYaw);
+		}
 
 		const XrQuaternionf relative = Conjugate(s_centre.orientation) * s_view.head.orientation;
 		const float yaw = WrapAngle(s_roomYaw + GetYaw(relative));
+		yaws[next++ % std::size(yaws)] = yaw;
 		s_headTurn = WrapAngle(yaw - s_headYaw);
 		s_headYaw = yaw;
 		s_headPitch = std::asin(std::clamp(Rotate(relative, { 0, 0, -1 }).y, -1.0f, 1.0f));
