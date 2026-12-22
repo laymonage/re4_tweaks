@@ -24,6 +24,9 @@ namespace re4t::vr
 	// Predicts where the head will be when the frame being recorded now is shown
 	bool LocateView(View& view);
 
+	// True once after the player has recentred with the headset's own button, which moves the origin of all poses
+	bool TakeRecentred();
+
 	// Copy a finished image for the headset. Render thread only.
 	void SubmitEye(int eye, IDirect3DSurface9* image, const View& view); // left (0), then right (1)
 	// Shown on a virtual screen: the middle part of the image, visibleHeight (0..1) tall, at the given width / height

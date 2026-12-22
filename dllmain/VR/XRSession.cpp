@@ -49,6 +49,7 @@ namespace
 	bool s_simulated = false;
 	std::atomic<bool> s_running = false;
 	std::atomic<XrTime> s_displayTime = 0;
+	std::atomic<bool> s_recentred = false;
 	ComPtr<IDirect3DDevice9> s_device9;
 	ComPtr<ID3D11Device> s_device11;
 	ComPtr<ID3D11DeviceContext> s_context;
@@ -338,6 +339,7 @@ namespace
 		XrPosef screenPose = {};
 		uint32_t frames = 0, newImages = 0;
 		auto lastLog = GetTickCount64();
+		XrTime recentreTime = 0;
 
 		for (;;)
 		{
@@ -348,6 +350,12 @@ namespace
 				{
 					s_running = false;
 					return;
+				}
+				if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING)
+				{
+					const auto change = (const XrEventDataReferenceSpaceChangePending*)&event;
+					if (change->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL)
+						recentreTime = std::max<XrTime>(change->changeTime, 1);
 				}
 				if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED)
 				{
@@ -386,6 +394,13 @@ namespace
 			}
 			s_displayTime = frame.predictedDisplayTime;
 			s_running = true;
+			if (recentreTime && s_displayTime >= recentreTime)
+			{
+				recentreTime = 0;
+				s_recentred = true;
+				wasScreen = false; // bring the virtual screen along
+			}
+
 			const bool screenBefore = isScreen;
 			if (UpdateSwapchains(view, isScreen, visibleHeight, aspect))
 			{
@@ -600,6 +615,11 @@ bool re4t::vr::LocateView(View& view)
 	view.fov[0] = { -1.030f, 0.881f, 0.860f, -1.051f };
 	view.fov[1] = { -0.878f, 1.031f, 0.867f, -1.042f };
 	return true;
+}
+
+bool re4t::vr::TakeRecentred()
+{
+	return s_recentred.exchange(false);
 }
 
 void re4t::vr::SubmitEye(int eye, IDirect3DSurface9* image, const View& view)
