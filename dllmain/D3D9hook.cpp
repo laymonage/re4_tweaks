@@ -5,13 +5,16 @@
 #include "Patches.h"
 #include "Settings.h"
 #include "VR/StereoReplay.h"
+#include "VR/DeviceEx.h"
 
 static IDirect3D9* (WINAPI* orgDirect3DCreate9)(UINT SDKVersion);
 static IDirect3D9* WINAPI hook_Direct3DCreate9(UINT SDKVersion)
 {
 	spd::log()->info("{} -> Creating IDirect3D9 object...", __FUNCTION__);
 
-	IDirect3D9* d3dInterface = orgDirect3DCreate9(SDKVersion);
+	IDirect3D9* d3dInterface = re4t::vr::CreateD3D9(SDKVersion);
+	if (!d3dInterface)
+		d3dInterface = orgDirect3DCreate9(SDKVersion);
 	return new hook_Direct3D9(d3dInterface);
 }
 
@@ -130,7 +133,9 @@ HRESULT hook_Direct3D9::CreateDevice(UINT Adapter, D3DDEVTYPE DeviceType, HWND h
 
 	IDirect3DDevice9* device = nullptr;
 
-	HRESULT result = m_direct3D9->CreateDevice(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPresentationParameters, &device);
+	HRESULT result = re4t::vr::CreateDeviceEx(m_direct3D9, Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPresentationParameters, &device);
+	if (FAILED(result))
+		result = m_direct3D9->CreateDevice(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPresentationParameters, &device);
 	if (FAILED(result))
 	{
 		*ppReturnedDeviceInterface = nullptr;
@@ -310,6 +315,7 @@ void hook_Direct3DDevice9::GetGammaRamp(UINT iSwapChain, D3DGAMMARAMP* pRamp)
 
 HRESULT hook_Direct3DDevice9::CreateTexture(UINT Width, UINT Height, UINT Levels, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DTexture9** ppTexture, HANDLE* pSharedHandle)
 {
+	re4t::vr::ConvertManagedTexture(Pool, Usage, Width, Height, Levels, Format);
 	return m_direct3DDevice9->CreateTexture(Width, Height, Levels, Usage, Format, Pool, ppTexture, pSharedHandle);
 }
 
@@ -330,6 +336,7 @@ HRESULT hook_Direct3DDevice9::CreateDepthStencilSurface(UINT Width, UINT Height,
 
 HRESULT hook_Direct3DDevice9::CreateIndexBuffer(UINT Length, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DIndexBuffer9** ppIndexBuffer, HANDLE* pSharedHandle)
 {
+	re4t::vr::ConvertManagedBuffer(Pool);
 	return m_direct3DDevice9->CreateIndexBuffer(Length, Usage, Format, Pool, ppIndexBuffer, pSharedHandle);
 }
 
@@ -340,6 +347,7 @@ HRESULT hook_Direct3DDevice9::CreateRenderTarget(UINT Width, UINT Height, D3DFOR
 
 HRESULT hook_Direct3DDevice9::CreateVertexBuffer(UINT Length, DWORD Usage, DWORD FVF, D3DPOOL Pool, IDirect3DVertexBuffer9** ppVertexBuffer, HANDLE* pSharedHandle)
 {
+	re4t::vr::ConvertManagedBuffer(Pool);
 	return m_direct3DDevice9->CreateVertexBuffer(Length, Usage, FVF, Pool, ppVertexBuffer, pSharedHandle);
 }
 

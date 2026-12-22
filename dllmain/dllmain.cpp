@@ -13,6 +13,7 @@
 #include "UI_DebugWindows.h"
 #include "../wrappers/wrappers.h"
 #include "VR/StereoReplay.h"
+#include "VR/DeviceEx.h"
 
 HMODULE g_module_handle = nullptr;
 
@@ -78,6 +79,8 @@ void Init_Main()
 
 	// Check for re4_tweaks updates
 	CreateThreadAutoClose(0, 0, (LPTHREAD_START_ROUTINE)&updateCheck, NULL, 0, NULL);
+
+	re4t::vr::InitDeviceEx();
 
 	// Various display-related tweaks
 	re4t::init::DisplayTweaks();

@@ -316,6 +316,7 @@ echo | set /p dummyName=#define GIT_BRANCH ^"%VAR%^" &gt;&gt; gitparams.h</Comma
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup Condition="'$(BuildVR)'=='true'">
+    <ClCompile Include="VR\DeviceEx.cpp" />
     <ClCompile Include="VR\StereoReplay.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

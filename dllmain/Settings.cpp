@@ -322,6 +322,9 @@ void ReadSettingsIni(std::wstring ini_path, setType type)
 		re4t::cfg->bEnableDPIScale = ini.getBool("IMGUI", "EnableDPIScale", re4t::cfg->bEnableDPIScale);
 		re4t::cfg->bDisableMenuTip = ini.getBool("IMGUI", "DisableMenuTip", re4t::cfg->bDisableMenuTip);
 
+		// VR
+		re4t::cfg->bVREnabled = ini.getBool("VR", "Enabled", re4t::cfg->bVREnabled);
+
 		// DEBUG
 		re4t::cfg->bVerboseLog = ini.getBool("DEBUG", "VerboseLog", re4t::cfg->bVerboseLog);
 		re4t::cfg->bNeverHideCursor = ini.getBool("DEBUG", "NeverHideCursor", re4t::cfg->bNeverHideCursor);

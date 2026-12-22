@@ -183,6 +183,9 @@ public:
 	bool bDisableFramelimiting = false;
 	int iVRReplayTest = 0;
 
+	// VR
+	bool bVREnabled = false;
+
 	float fdbg1 = 1.0f;
 	float fdbg2 = 1.0f;
 	float fdbg3 = 1.0f;
