@@ -39,6 +39,29 @@ namespace
 			EvtMgr->IsAliveEvt(EvtMgr->NowExeEvtName_1C, 0, AliveEvtType::AliveEvtTypeNormal);
 	}
 
+	// While an item pickup message is shown, the game stops drawing the world and shows a still picture of it instead. That
+	// picture has to stay with the head pose it was taken from, or it would follow the player's head around.
+	bool IsWorldStill()
+	{
+		return FlagIsSet(GlobalPtr()->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_SUSPEND));
+	}
+
+	bool GetView(View& view)
+	{
+		static View last;
+		static bool hasLast = false;
+		if (UseVirtualScreen())
+			return hasLast = false;
+		if (hasLast && IsWorldStill())
+		{
+			view = last;
+			return true;
+		}
+		hasLast = LocateView(view);
+		last = view;
+		return hasLast;
+	}
+
 	void ApplyHead(CAMERA& cam, const View& view)
 	{
 		// The game camera decides where the player stands and which way is forward. Pitch and roll are left to the head.
@@ -115,7 +138,7 @@ namespace
 		s_viewObject = self;
 		s_cameraMoved = true;
 		View view;
-		if (IsSessionRunning() && !UseVirtualScreen() && LocateView(view))
+		if (IsSessionRunning() && GetView(view))
 		{
 			CAMERA& cam = GlobalPtr()->Camera_74;
 			memcpy(&s_original, &cam, sizeof(cam));
