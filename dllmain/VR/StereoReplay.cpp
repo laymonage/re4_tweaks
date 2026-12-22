@@ -87,7 +87,7 @@ namespace
 	void* s_oneShot[6]; // image pack loads and texture creation
 	void* s_setProjection;
 	void* s_postProcess;
-	float* s_pViewportScale[2]; // GX screen lines to pixels: the setting, and the value in use
+	float* s_pViewportScale[4]; // GX screen lines to pixels: the setting, the value in use, and two saved copies
 	uint32_t* s_pBackBufferHeight;
 	uint32_t* s_pBackBufferWidth;
 	CopyTexState* s_pCopyTex;
@@ -207,27 +207,35 @@ namespace
 		return true;
 	}
 
-	void SaveBmp(const char* name, const D3DLOCKED_RECT& r)
+	// step: saves every nth pixel, for smaller files
+	void SaveBmp(const char* name, const D3DLOCKED_RECT& r, UINT step = 1)
 	{
+		const UINT width = s_imageDesc.Width / step, height = s_imageDesc.Height / step;
 		const std::filesystem::path dir = std::filesystem::path(rootPath) / "vr_captures";
 		std::error_code ec;
 		std::filesystem::create_directories(dir, ec);
 		BITMAPFILEHEADER fh = {};
 		BITMAPINFOHEADER ih = {};
-		const DWORD size = s_imageDesc.Width * s_imageDesc.Height * 4;
+		const DWORD size = width * height * 4;
 		fh.bfType = 0x4D42;
 		fh.bfOffBits = sizeof(fh) + sizeof(ih);
 		fh.bfSize = fh.bfOffBits + size;
 		ih.biSize = sizeof(ih);
-		ih.biWidth = s_imageDesc.Width;
-		ih.biHeight = -(LONG)s_imageDesc.Height;
+		ih.biWidth = width;
+		ih.biHeight = -(LONG)height;
 		ih.biPlanes = 1;
 		ih.biBitCount = 32;
 		std::ofstream f(dir / name, std::ios::binary);
 		f.write((const char*)&fh, sizeof(fh));
 		f.write((const char*)&ih, sizeof(ih));
-		for (UINT y = 0; y < s_imageDesc.Height; y++)
-			f.write((const char*)r.pBits + y * r.Pitch, s_imageDesc.Width * 4);
+		std::vector<uint32_t> row(width);
+		for (UINT y = 0; y < height; y++)
+		{
+			const auto src = (const uint32_t*)((const char*)r.pBits + y * step * r.Pitch);
+			for (UINT x = 0; x < width; x++)
+				row[x] = src[x * step];
+			f.write((const char*)row.data(), width * 4);
+		}
 	}
 
 	// Reads both images back. Slow, so only done now and then.
@@ -261,6 +269,15 @@ namespace
 		const double total = double(s_imageDesc.Width) * s_imageDesc.Height;
 		spd::log()->info("[VR] compare {} frame {} room {:#x}: {:.4f}% pixels differ, max delta {}, {:.1f}% of image lit",
 			label, frame, GlobalPtr() ? GlobalPtr()->curRoomId_4FAC : 0, 100.0 * differ / total, maxDelta, 100.0 * lit / total);
+
+		if (s_mode == re4t::vr::ReplayTest::Simulated)
+		{
+			for (int i = 0; i < 2; i++)
+				SaveBmp(fmt::format("{}_{:05}_{}.bmp", label, frame, i + 1).c_str(), r[i], 5);
+			s_sysmem[0]->UnlockRect();
+			s_sysmem[1]->UnlockRect();
+			return;
+		}
 
 		// Keep the latest images and the worst mismatch
 		static double worst = 0;
@@ -301,13 +318,13 @@ namespace
 		float eyeX = 0;                 // game units
 		float panelWidth, panelHeight;  // where 2D elements go: half size of a panel at a distance of 1
 	};
-	constexpr float PanelDistance = 2000.0f, PanelHalfWidth = 0.75f, VisibleLines = 336.0f;
+	constexpr float PanelDistance = 2000.0f, PanelHalfWidth = 0.75f, VisibleLines = 336.0f, ScreenAspect = 4.0f / 3.0f;
 
-	EyeView MakeEyeView(const re4t::vr::View& view, int eye, float panelAspect)
+	EyeView MakeEyeView(const re4t::vr::View& view, int eye)
 	{
 		const XrFovf& f = view.fov[eye];
 		const float l = std::tan(f.angleLeft), r = std::tan(f.angleRight), u = std::tan(f.angleUp), d = std::tan(f.angleDown);
-		return { 2 / (r - l), 2 / (u - d), (r + l) / (r - l), (u + d) / (u - d), view.eyeX[eye] * re4t::vr::UnitsPerMetre, PanelHalfWidth, PanelHalfWidth / panelAspect };
+		return { 2 / (r - l), 2 / (u - d), (r + l) / (r - l), (u + d) / (u - d), view.eyeX[eye] * re4t::vr::UnitsPerMetre, PanelHalfWidth, PanelHalfWidth / ScreenAspect };
 	}
 
 	// Hides whatever the game draws outside the visible part of its screen, such as the letterbox bars
@@ -477,23 +494,23 @@ namespace
 		s_stats = Stats();
 	}
 
-	// The game scales its 448-line screen by width only and letterboxes the rest. In stereo it has to fill the image.
-	void SetViewportScale(bool fill, float& panelAspect)
+	// The game scales its 448-line screen by width only, for a widescreen image. Its screen filters break when the image is
+	// taller than that, so in the headset the 448 lines always fill the image. The virtual screen undoes the stretching.
+	void SetViewportScale(bool fill)
 	{
 		static float normal = 0, ours = 0;
 		if (*s_pViewportScale[0] != ours)
 			normal = *s_pViewportScale[0]; // the game has set it
-		const float full = *s_pBackBufferHeight / 448.0f;
-		ours = fill ? full : normal;
-		*s_pViewportScale[0] = *s_pViewportScale[1] = ours;
-		panelAspect = *s_pBackBufferWidth / (448.0f * normal);
+		const float scale = fill ? *s_pBackBufferHeight / 448.0f : normal;
+		// Every frame, and the saved copies too: the game thread saves and restores the setting around its shadow pass, and
+		// would otherwise bring back the old value
+		ours = scale;
+		for (float* p : s_pViewportScale)
+			*p = scale;
 	}
 
 	void DrawForHeadset(Queue* q, uint32_t end, const re4t::vr::View* view)
 	{
-		float aspect;
-		SetViewportScale(view != nullptr, aspect);
-
 		IDirect3DSurface9* rt = nullptr;
 		IDirect3DSurface9* depth = nullptr;
 		D3DVIEWPORT9 viewport;
@@ -517,7 +534,7 @@ namespace
 					ClearForReplay(rt, depth, clearColor, clearZ);
 					s_device->SetViewport(&viewport);
 				}
-				const EyeView eyeView = MakeEyeView(current, eye, aspect);
+				const EyeView eyeView = MakeEyeView(current, eye);
 				PlayPass(q, end, eye, 0, &eyeView);
 				ClipToPanel(false, 0, 0, 0, 0);
 				if (!eye)
@@ -536,7 +553,7 @@ namespace
 			static uint32_t frame = 0;
 			if (s_mode == re4t::vr::ReplayTest::Simulated && ++frame % 120 == 0 && Capture(0) && Capture(1))
 				CompareImages(frame, "screen");
-			re4t::vr::SubmitScreen(rt, VisibleLines / 448.0f * *s_pBackBufferWidth / (aspect * *s_pBackBufferHeight));
+			re4t::vr::SubmitScreen(rt, VisibleLines / 448.0f, ScreenAspect * 448.0f / VisibleLines);
 		}
 		if (rt) rt->Release();
 		if (depth) depth->Release();
@@ -555,6 +572,9 @@ namespace
 		static int framesDrawn = 0;
 		if (s_postProcess && framesDrawn < 60 && ++framesDrawn == 60 && (s_mode == re4t::vr::ReplayTest::Off || s_mode == re4t::vr::ReplayTest::Simulated))
 			re4t::vr::StartSession(s_device, s_mode == re4t::vr::ReplayTest::Simulated);
+
+		if (s_postProcess)
+			SetViewportScale(re4t::vr::IsSessionRunning());
 
 		// Find where the frame ends
 		uint32_t end = 0, count = 0;
@@ -707,9 +727,10 @@ void re4t::vr::InitStereoReplay()
 		auto post = hook::pattern("E8 ? ? ? ? 6A 13 E8 ? ? ? ? A1");
 		auto scale = hook::pattern("74 2B D9 1D ? ? ? ? D9 45 0C D9 15 ? ? ? ? D9 45 F8 D9 1D ? ? ? ? D9 1D");
 		auto size = hook::pattern("55 8B EC A1 ? ? ? ? DB 05 ? ? ? ? 83 EC 08 85 C0 79 06 D8 05 ? ? ? ? 0F B7 4D 08");
-		if (post.size() != 1 || scale.size() != 1 || size.size() != 1 || !InitCamera())
+		auto save = hook::pattern("C7 04 01 ? ? ? ? D9 05 ? ? ? ? D9 15 ? ? ? ? D9 1D ? ? ? ? C3"); // [0] saves, [1] restores
+		if (post.size() != 1 || scale.size() != 1 || size.size() != 1 || save.size() != 2 || !InitCamera())
 		{
-			spd::log()->error("[VR] unsupported game version ({} {} {}), VR stays off", post.size(), scale.size(), size.size());
+			spd::log()->error("[VR] unsupported game version ({} {} {} {}), VR stays off", post.size(), scale.size(), size.size(), save.size());
 			return;
 		}
 		// Its recorder stores the command with: mov dword ptr [ecx+eax], imm32
@@ -722,6 +743,8 @@ void re4t::vr::InitStereoReplay()
 				s_postProcess = *(void**)(p + i + 3);
 		s_pViewportScale[0] = *scale.get(0).get<float*>(13);
 		s_pViewportScale[1] = *scale.get(0).get<float*>(28);
+		s_pViewportScale[2] = *save.get(0).get<float*>(15);
+		s_pViewportScale[3] = *save.get(0).get<float*>(21);
 		s_pBackBufferWidth = *size.get(0).get<uint32_t*>(4);
 		s_pBackBufferHeight = *size.get(0).get<uint32_t*>(0x35);
 	}

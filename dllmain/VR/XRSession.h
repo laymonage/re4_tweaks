@@ -26,5 +26,6 @@ namespace re4t::vr
 
 	// Copy a finished image for the headset. Render thread only.
 	void SubmitEye(int eye, IDirect3DSurface9* image, const View& view); // left (0), then right (1)
-	void SubmitScreen(IDirect3DSurface9* image, float visibleHeight);    // on a virtual screen; visibleHeight is 0..1
+	// Shown on a virtual screen: the middle part of the image, visibleHeight (0..1) tall, at the given width / height
+	void SubmitScreen(IDirect3DSurface9* image, float visibleHeight, float aspect);
 }

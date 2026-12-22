@@ -22,7 +22,7 @@ using namespace re4t::vr;
 namespace
 {
 	constexpr XrTime PredictAhead = 30'000'000; // ns; a frame is recorded, then drawn, then picked up by the session thread
-	constexpr float ScreenDistance = 2.5f, ScreenWidth = 3.6f; // metres
+	constexpr float ScreenDistance = 3.2f, ScreenWidth = 3.6f; // metres
 
 	// Images travel from the game to the session thread through these. The GPU can be more than a frame behind, so several
 	// can be waiting for it, and none may be replaced before it is finished or the headset would never get a new image.
@@ -37,7 +37,7 @@ namespace
 		ComPtr<IDirect3DQuery9> done;
 		View view;
 		bool isScreen;
-		float visibleHeight;
+		float visibleHeight, aspect;
 	} s_slots[4];
 	std::mutex s_slotMutex;
 	Slot* s_writing = nullptr; // render thread only
@@ -220,7 +220,7 @@ namespace
 	}
 
 	// Copies the newest finished images into the swapchains, if there are new ones
-	bool UpdateSwapchains(View& view, bool& isScreen, float& visibleHeight)
+	bool UpdateSwapchains(View& view, bool& isScreen, float& visibleHeight, float& aspect)
 	{
 		Slot* newest = nullptr;
 		{
@@ -246,6 +246,7 @@ namespace
 		view = slot.view;
 		isScreen = slot.isScreen;
 		visibleHeight = slot.visibleHeight;
+		aspect = slot.aspect;
 		bool ok = true;
 		for (int eye = 0; eye < (isScreen ? 1 : 2) && ok; eye++)
 		{
@@ -270,7 +271,7 @@ namespace
 	void SessionLoop()
 	{
 		bool begun = false, haveImage = false, isScreen = false, wasScreen = false;
-		float visibleHeight = 1;
+		float visibleHeight = 1, aspect = 1;
 		View view = {};
 		XrPosef screenPose = {};
 		uint32_t frames = 0, newImages = 0;
@@ -324,7 +325,7 @@ namespace
 			s_displayTime = frame.predictedDisplayTime;
 			s_running = true;
 
-			if (UpdateSwapchains(view, isScreen, visibleHeight))
+			if (UpdateSwapchains(view, isScreen, visibleHeight, aspect))
 			{
 				haveImage = true;
 				newImages++;
@@ -367,7 +368,7 @@ namespace
 			screen.subImage.swapchain = s_swapchains[0].handle;
 			screen.subImage.imageRect = { { 0, ((int32_t)s_height - rows) / 2 }, { (int32_t)s_width, rows } };
 			screen.pose = screenPose;
-			screen.size = { ScreenWidth, ScreenWidth * rows / s_width };
+			screen.size = { ScreenWidth, ScreenWidth / aspect };
 
 			const auto layer = isScreen ? (const XrCompositionLayerBaseHeader*)&screen : (const XrCompositionLayerBaseHeader*)&world;
 			const bool show = haveImage && frame.shouldRender && (!isScreen || wasScreen);
@@ -538,11 +539,12 @@ void re4t::vr::SubmitEye(int eye, IDirect3DSurface9* image, const View& view)
 	Finish();
 }
 
-void re4t::vr::SubmitScreen(IDirect3DSurface9* image, float visibleHeight)
+void re4t::vr::SubmitScreen(IDirect3DSurface9* image, float visibleHeight, float aspect)
 {
 	if (s_simulated || !Copy(0, image))
 		return;
 	s_writing->isScreen = true;
 	s_writing->visibleHeight = visibleHeight;
+	s_writing->aspect = aspect;
 	Finish();
 }
