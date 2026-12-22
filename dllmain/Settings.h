@@ -187,6 +187,9 @@ public:
 	bool bVREnabled = false;
 	int iVRRenderWidth = 0;
 	int iVRRenderHeight = 0;
+	bool bVRFirstPerson = true;
+	float fVRSnapTurnAngle = 45.0f;
+	float fVRSmoothTurnSpeed = 120.0f;
 
 	float fdbg1 = 1.0f;
 	float fdbg2 = 1.0f;

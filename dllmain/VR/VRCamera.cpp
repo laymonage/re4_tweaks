@@ -7,6 +7,7 @@
 #include "../Settings.h"
 #include "../Patches.h"
 #include "VRCamera.h"
+#include "VRMath.h"
 
 using namespace re4t::vr;
 
@@ -39,6 +40,148 @@ namespace
 			FlagIsSet(pG->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_MOVIE2_ON)) ||
 			EvtMgr->IsAliveEvt(EvtMgr->NowExeEvtName_1C, 0, AliveEvtType::AliveEvtTypeNormal);
 	}
+
+	// Where the player's head counts as straight ahead at the character's eye height
+	XrPosef s_centre = { { 0, 0, 0, 1 }, { 0, 0, 0 } };
+
+	void Recentre(const View& view)
+	{
+		const XrVector3f forward = Rotate(view.head.orientation, { 0, 0, -1 });
+		const float yaw = std::atan2(-forward.x, -forward.z);
+		s_centre = { { 0, std::sin(yaw / 2), 0, std::cos(yaw / 2) }, view.head.position };
+	}
+
+	float FrameSeconds() { return GlobalPtr()->deltaTime_70 / 30.0f; }
+
+	constexpr uint32_t HeadPart = 4, ChestPart = 2; // the same for all playable characters' skeletons
+
+	cParts* GetPart(cModel* model, uint32_t index)
+	{
+		cParts* part = model->childParts_F4;
+		while (part && index--)
+			part = part->nextParts_F4;
+		return part;
+	}
+
+	// Scripted cameras and scopes stay as they are
+	bool IsFirstPerson()
+	{
+		constexpr uint8_t FollowPlayer = 0xA;
+		return re4t::cfg->bVRFirstPerson && PlayerPtr() && CamCtrl->r0_34 == FollowPlayer && GetPart(PlayerPtr(), HeadPart);
+	}
+
+	// Position of the character's eyes, and the direction the body faces
+	void GetBodyView(Vec& eye, float& yaw)
+	{
+		cPlayer* player = PlayerPtr();
+		yaw = player->ang_A0.y;
+		const Vec feet = player->pos_94, head = GetPart(player, HeadPart)->world_70;
+
+		// Following the animated head makes people sick, so while walking and aiming the view is at a fixed place above the
+		// feet. Climbing, falling and being knocked down do move it.
+		constexpr float EyeHeight = 1650, EyeForward = 80, HeadToEyes = 70;
+		const bool steady = player->r_no_0_FC == 0 && player->r_no_1_FD <= 6;
+		Vec target = steady ? Vec(std::sin(yaw) * EyeForward, EyeHeight, std::cos(yaw) * EyeForward) :
+			Vec(head.x - feet.x, head.y - feet.y + HeadToEyes, head.z - feet.z);
+
+		static Vec offset;
+		static uint32_t lastFrame = 0;
+		const uint32_t frame = GlobalPtr()->frameCounter_530C;
+		const float rate = frame - lastFrame > 30 ? 1.0f : 1 - std::exp(-6 * FrameSeconds());
+		if (frame != lastFrame)
+			offset = Vec(offset.x + (target.x - offset.x) * rate, offset.y + (target.y - offset.y) * rate, offset.z + (target.z - offset.z) * rate);
+		lastFrame = frame;
+		eye = Vec(feet.x + offset.x, feet.y + offset.y, feet.z + offset.z);
+	}
+
+	// Right stick: turn the character, or recentre when held down
+	void UpdateTurning()
+	{
+		if (!s_changed || !IsFirstPerson() || !(isController() || re4t::cfg->iVRReplayTest))
+			return;
+
+		const JOY& joy = JoyPtr()[0];
+		static float held = 0;
+		held = (joy.on_14 & JOY_RS) ? held + FrameSeconds() : 0;
+		View view;
+		if (held > 0.5f && LocateView(view))
+		{
+			Recentre(view);
+			held = -1000; // once per press
+		}
+
+		cPlayer* player = PlayerPtr();
+		const uint32_t* stop = GlobalPtr()->flags_STOP_0_170;
+		constexpr uint8_t Weapon = 6; // the stick can be aiming
+		if (player->r_no_0_FC != 0 || player->r_no_1_FD >= Weapon || (stop[0] & 0x90000000)) // SPF_KEY, SPF_PL
+			return;
+
+		const int stick = joy.rightStick_X_8;
+		constexpr int Dead = 16, Full = 70, Snap = 40;
+		constexpr float Radians = 3.14159265f / 180;
+		static bool snapped = false;
+		if (re4t::cfg->fVRSnapTurnAngle > 0)
+		{
+			if (std::abs(stick) < Dead)
+				snapped = false;
+			else if (std::abs(stick) > Snap && !snapped)
+			{
+				snapped = true;
+				player->ang_A0.y -= std::copysign(re4t::cfg->fVRSnapTurnAngle * Radians, (float)stick);
+			}
+		}
+		else if (std::abs(stick) > Dead)
+			player->ang_A0.y -= std::clamp(stick / (float)Full, -1.0f, 1.0f) * re4t::cfg->fVRSmoothTurnSpeed * Radians * FrameSeconds();
+	}
+
+	// Shrinks the character's head into the chest while the model is prepared for drawing
+	class HideHead
+	{
+		struct Saved
+		{
+			cParts* part;
+			Mtx matrix;
+		};
+		static std::vector<Saved>& List()
+		{
+			static std::vector<Saved> list;
+			return list;
+		}
+
+	public:
+		HideHead()
+		{
+			auto& saved = List();
+			saved.clear();
+			if (!s_changed || !IsFirstPerson())
+				return;
+			cParts* const head = GetPart(PlayerPtr(), HeadPart);
+			const auto& chest = GetPart(PlayerPtr(), ChestPart)->mat_C;
+			for (cParts* part = PlayerPtr()->childParts_F4; part; part = part->nextParts_F4)
+			{
+				cCoord* parent = part;
+				while (parent && parent != head && parent != PlayerPtr())
+					parent = parent->pParent_6C;
+				if (parent != head)
+					continue;
+				Saved& s = saved.emplace_back();
+				s.part = part;
+				memcpy(s.matrix, part->mat_C, sizeof(Mtx));
+				for (int r = 0; r < 3; r++)
+				{
+					for (int c = 0; c < 3; c++)
+						part->mat_C[r][c] *= 0.001f;
+					part->mat_C[r][3] = chest[r][3];
+				}
+			}
+		}
+
+		~HideHead()
+		{
+			for (const Saved& s : List())
+				memcpy(s.part->mat_C, s.matrix, sizeof(Mtx));
+		}
+	};
 
 	// Item pickups hide the whole world and show a picture of it behind the item instead. One flat picture can't work for
 	// two eyes and a moving head, so the world stays visible: it is drawn with the display flags from before the pickup, and
@@ -203,6 +346,7 @@ namespace
 
 	void __cdecl Trans_hook()
 	{
+		HideHead hideHead;
 		if (!s_keepWorld)
 			return Trans_orig();
 		ShowWorld show;
@@ -238,8 +382,9 @@ namespace
 
 	void ApplyHead(CAMERA& cam, const View& view)
 	{
-		// The game camera decides where the player stands and which way is forward. Pitch and roll are left to the head.
-		const Vec eye = cam.CamPoint_A4.Campos_0, target = cam.CamPoint_A4.Target_C;
+		// The game decides where the player stands and which way is forward. Pitch and roll are left to the head.
+		Vec eye = cam.CamPoint_A4.Campos_0;
+		const Vec target = cam.CamPoint_A4.Target_C;
 		const float dx = target.x - eye.x, dz = target.z - eye.z, flat = std::sqrt(dx * dx + dz * dz);
 		static float sinYaw = 0, cosYaw = 1;
 		if (flat > 1.0f) // keep the last direction when looking straight up or down
@@ -247,13 +392,21 @@ namespace
 			sinYaw = -dx / flat;
 			cosYaw = -dz / flat;
 		}
+		if (IsFirstPerson())
+		{
+			float yaw;
+			GetBodyView(eye, yaw);
+			sinYaw = -std::sin(yaw);
+			cosYaw = -std::cos(yaw);
+		}
 
-		const auto& q = view.head.orientation;
+		const XrQuaternionf toCentre = Conjugate(s_centre.orientation);
+		const XrQuaternionf q = toCentre * view.head.orientation;
 		const float h[3][3] = {
 			{ 1 - 2 * (q.y * q.y + q.z * q.z), 2 * (q.x * q.y - q.z * q.w), 2 * (q.x * q.z + q.y * q.w) },
 			{ 2 * (q.x * q.y + q.z * q.w), 1 - 2 * (q.x * q.x + q.z * q.z), 2 * (q.y * q.z - q.x * q.w) },
 			{ 2 * (q.x * q.z - q.y * q.w), 2 * (q.y * q.z + q.x * q.w), 1 - 2 * (q.x * q.x + q.y * q.y) } };
-		const auto& p = view.head.position;
+		const XrVector3f p = Rotate(toCentre, view.head.position - s_centre.position);
 		const float px = p.x * UnitsPerMetre, py = p.y * UnitsPerMetre, pz = p.z * UnitsPerMetre;
 
 		auto& m = cam.mat_0; // camera to world
@@ -336,6 +489,7 @@ namespace
 	{
 		s_cameraMoved = false;
 		s_pickup = nullptr;
+		UpdateTurning();
 		TaskScheduler_orig();
 		if (!s_cameraMoved && s_changed && s_viewObject)
 		{
