@@ -646,6 +646,25 @@ bool re4t::vr::LocateView(View& view)
 	return true;
 }
 
+void re4t::vr::LocateHands(Hand (&hands)[2])
+{
+	hands[0] = hands[1] = {};
+	if (!s_running || !re4t::cfg->bVRMotionControllers)
+		return;
+	if (!s_simulated)
+	{
+		if (s_hasActions)
+			ReadHands(s_space, s_displayTime + PredictAhead, hands);
+		return;
+	}
+	// The right hand points around independently of the head
+	const float yaw = 0.7f * std::sin(GetTickCount64() / 1300.0f), pitch = 0.5f * std::sin(GetTickCount64() / 1700.0f);
+	hands[1].tracked = true;
+	hands[1].aim.orientation = XrQuaternionf{ 0, std::sin(yaw / 2), 0, std::cos(yaw / 2) } * XrQuaternionf{ std::sin(pitch / 2), 0, 0, std::cos(pitch / 2) };
+	hands[1].aim.position = { 0.2f, -0.3f, -0.4f };
+	hands[1].grip = hands[1].aim;
+}
+
 bool re4t::vr::TakeRecentred()
 {
 	return s_recentred.exchange(false);

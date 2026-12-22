@@ -25,6 +25,9 @@ namespace re4t::vr
 	// Predicts where the head will be when the frame being recorded now is shown
 	bool LocateView(View& view);
 
+	// The motion controllers at the same moment. Not tracked when there are none.
+	void LocateHands(struct Hand (&hands)[2]);
+
 	// True once after the player has recentred with the headset's own button, which moves the origin of all poses
 	bool TakeRecentred();
 

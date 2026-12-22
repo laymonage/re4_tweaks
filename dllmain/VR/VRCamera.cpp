@@ -7,6 +7,7 @@
 #include "../Settings.h"
 #include "../Patches.h"
 #include "VRCamera.h"
+#include "XRInput.h"
 #include "VRMath.h"
 
 using namespace re4t::vr;
@@ -134,6 +135,8 @@ namespace
 	float s_roomYaw = 0;       // which way s_centre faces in the game's world
 	float s_headYaw = 0;       // which way the player looks
 	float s_headPitch = 0;     // up is positive
+	bool s_handAims = false;   // the right motion controller points the gun
+	float s_handYaw = 0, s_handPitch = 0;
 	float s_headTurn = 0;      // how far the head turned since the last frame
 	bool s_align = true;       // face the way the character does, after the game's own camera or a jump to another place
 	View s_view;               // this frame's head pose
@@ -271,6 +274,18 @@ namespace
 		s_headPitch = std::asin(std::clamp(Rotate(relative, { 0, 0, -1 }).y, -1.0f, 1.0f));
 		s_steering = true;
 
+		Hand hands[2];
+		LocateHands(hands);
+		s_handAims = hands[1].tracked;
+		if (s_handAims)
+		{
+			const XrQuaternionf aim = Conjugate(s_centre.orientation) * hands[1].aim.orientation;
+			const float up = std::clamp(Rotate(aim, { 0, 0, -1 }).y, -1.0f, 1.0f);
+			s_handPitch = std::asin(up);
+			if (std::abs(up) < 0.95f) // no direction when pointing straight up or down
+				s_handYaw = WrapAngle(s_roomYaw + GetYaw(aim));
+		}
+
 		if (!isController() && !re4t::cfg->iVRReplayTest)
 			return;
 		const JOY& joy = JoyPtr()[0];
@@ -356,7 +371,7 @@ namespace
 	// the side.
 	void AimPlayer(cPlayer* player, PlayerFunc move)
 	{
-		player->ang_A0.y = WrapAngle(player->ang_A0.y + s_headTurn);
+		player->ang_A0.y = s_handAims ? s_handYaw : WrapAngle(player->ang_A0.y + s_headTurn);
 
 		static float stickHeight = 0;
 		static uint32_t lastFrame = 0;
@@ -365,12 +380,20 @@ namespace
 			stickHeight = 0;
 		lastFrame = frame;
 		constexpr float Highest = 1.24f, Lowest = 1.06f; // measured angles of the gun at 1 and -1
-		const float headHeight = s_headPitch / (s_headPitch > 0 ? Highest : Lowest);
+		if (s_handAims)
+			stickHeight = 0;
+		const float pitch = s_handAims ? s_handPitch : s_headPitch;
+		const float headHeight = pitch / (pitch > 0 ? Highest : Lowest);
 		const float height = std::clamp(headHeight + stickHeight, -1.0f, 1.0f);
 		s_aimHeight->current = s_aimHeight->target = height;
 		player->Wep_7D8->m_CenterX_28 = height * 1.5707964f; // the gun sways around this
 
 		move(player);
+		if (s_handAims) // the stick doesn't aim
+		{
+			player->ang_A0.y = s_handYaw;
+			return FollowPlayer(player);
+		}
 		constexpr int UpOrDown = 0xC; // direction buttons
 		if (JoyPtr()[0].leftStick_Y_4 || ((int)JoyPtr()[0].on_14 & UpOrDown)) // the gun also sways by itself
 			stickHeight = std::clamp(stickHeight + s_aimHeight->target - height, -1.0f - headHeight, 1.0f - headHeight);
