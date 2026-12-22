@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Builds the 32-bit OpenXR loader from the OpenXR-SDK submodule.
+     Mirrors the dynamic loader in OpenXR-SDK/src/loader/CMakeLists.txt. When updating the submodule,
+     compare the source list with that file and update OpenXRMajor/Minor/Patch below. -->
+<Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32">
+      <Configuration>Debug</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{5B0E7C52-3C0B-4F0A-9E57-6E1B8E0C2A65}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>openxr_loader</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <ProjectName>openxr_loader</ProjectName>
+    <OpenXRMajor>1</OpenXRMajor>
+    <OpenXRMinor>1</OpenXRMinor>
+    <OpenXRPatch>65</OpenXRPatch>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <CharacterSet>MultiByte</CharacterSet>
+    <PlatformToolset>v145</PlatformToolset>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <CharacterSet>MultiByte</CharacterSet>
+    <PlatformToolset>v145</PlatformToolset>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <TargetName>openxr_loader</TargetName>
+    <LinkIncremental Condition="'$(Configuration)'=='Release'">false</LinkIncremental>
+    <LoaderDefines>XR_OS_WINDOWS;XR_USE_PLATFORM_WIN32;XR_USE_GRAPHICS_API_OPENGL;XR_USE_GRAPHICS_API_D3D11;XR_USE_GRAPHICS_API_D3D12;XR_USE_TIMESPEC;XRAPI_DLL_EXPORT;NOMINMAX;XR_CURRENT_API_MAJOR_VERSION=$(OpenXRMajor);XR_CURRENT_API_MINOR_VERSION=$(OpenXRMinor);XR_CURRENT_API_PATCH_VERSION=$(OpenXRPatch)</LoaderDefines>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <WarningLevel>Level3</WarningLevel>
+      <AdditionalIncludeDirectories>..\OpenXR-SDK\include;..\OpenXR-SDK\src;..\OpenXR-SDK\src\common;..\OpenXR-SDK\src\loader;..\OpenXR-SDK\src\external\jsoncpp\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <PreprocessorDefinitions>WIN32;_WINDOWS;$(LoaderDefines);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+    </ClCompile>
+    <ResourceCompile>
+      <PreprocessorDefinitions>$(LoaderDefines);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <ModuleDefinitionFile>..\OpenXR-SDK\src\loader\openxr-loader.def</ModuleDefinitionFile>
+      <AdditionalDependencies>advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+    <PostBuildEvent>
+      <Command>copy /Y "$(TargetPath)" "%BIO4_BIN%\$(TargetFileName)"</Command>
+    </PostBuildEvent>
+  </ItemDefinitionGroup>
+  <!-- Static CRT, as upstream does for the DLL -->
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
+    <ClCompile>
+      <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+      <PreprocessorDefinitions>_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ResourceCompile>
+      <PreprocessorDefinitions>_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+    <ClCompile>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="..\OpenXR-SDK\src\loader\android_utilities.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\loader\api_layer_interface.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\loader\loader_core.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\loader\loader_init_data.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\loader\loader_instance.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\loader\loader_logger.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\loader\loader_logger_recorders.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\loader\loader_properties.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\loader\manifest_file.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\loader\runtime_interface.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\loader\xr_generated_loader.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\common\filesystem_utils.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\common\object_info.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\xr_generated_dispatch_table_core.c" />
+    <ClCompile Include="..\OpenXR-SDK\src\external\jsoncpp\src\lib_json\json_reader.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\external\jsoncpp\src\lib_json\json_value.cpp" />
+    <ClCompile Include="..\OpenXR-SDK\src\external\jsoncpp\src\lib_json\json_writer.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="..\OpenXR-SDK\src\loader\loader.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\OpenXR-SDK\src\loader\openxr-loader.def" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
