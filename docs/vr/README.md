@@ -99,3 +99,5 @@ Speed on an RTX 4070 Ti SUPER in r101, in the headset: 46-50 images per second w
 OpenXR must not be started while the graphics device is being created: loading the runtime then can deadlock with the driver. `StereoReplay` starts it after 60 frames.
 
 `CameraMove` doesn't run while the game is paused, so a hook on the main loop's `TaskScheduler` call applies the head pose in that case.
+
+During item pickups the game sets `STA_SUSPEND`: `ModelTrans` draws no models and a still picture of the world is shown. `VRCamera` keeps the last view while the flag is set; otherwise the picture is submitted with new head poses and sticks to the player's face.
