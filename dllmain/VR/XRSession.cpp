@@ -64,6 +64,22 @@ namespace
 		std::vector<XrSwapchainImageD3D11KHR> images;
 	} s_swapchains[2];
 
+	// Covers the whole view to hide the cut between the world and the virtual screen
+	class Fade
+	{
+		static constexpr float Seconds = 0.35f;
+		Swapchain chain;
+		std::vector<ComPtr<ID3D11RenderTargetView>> targets;
+		XrSpace headSpace = XR_NULL_HANDLE;
+		ULONGLONG start = 0;
+
+	public:
+		bool Create();
+		void Start() { start = GetTickCount64(); }
+		// False when there is nothing to fade
+		bool Update(XrCompositionLayerQuad& layer);
+	} s_fade;
+
 	bool Ok(XrResult r, const char* what)
 	{
 		if (XR_SUCCEEDED(r))
@@ -85,6 +101,57 @@ namespace
 		info.enabledExtensionCount = 1;
 		info.enabledExtensionNames = extensions;
 		return Ok(xrCreateInstance(&info, &s_instance), "xrCreateInstance");
+	}
+
+	bool Fade::Create()
+	{
+		XrSwapchainCreateInfo info{ XR_TYPE_SWAPCHAIN_CREATE_INFO };
+		info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+		info.format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+		info.width = info.height = 16;
+		info.sampleCount = info.faceCount = info.arraySize = info.mipCount = 1;
+		XrReferenceSpaceCreateInfo space{ XR_TYPE_REFERENCE_SPACE_CREATE_INFO };
+		space.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+		space.poseInReferenceSpace.orientation.w = 1;
+		if (!Ok(xrCreateReferenceSpace(s_session, &space, &headSpace), "head space for fading") ||
+			!Ok(xrCreateSwapchain(s_session, &info, &chain.handle), "swapchain for fading"))
+			return false;
+		uint32_t n = 0;
+		xrEnumerateSwapchainImages(chain.handle, 0, &n, nullptr);
+		chain.images.assign(n, { XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR });
+		xrEnumerateSwapchainImages(chain.handle, n, &n, (XrSwapchainImageBaseHeader*)chain.images.data());
+		const CD3D11_RENDER_TARGET_VIEW_DESC desc(D3D11_RTV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+		for (auto& image : chain.images)
+			if (FAILED(s_device11->CreateRenderTargetView(image.texture, &desc, &targets.emplace_back())))
+			{
+				targets.clear();
+				return false;
+			}
+		return true;
+	}
+
+	bool Fade::Update(XrCompositionLayerQuad& layer)
+	{
+		const float black = 1 - (GetTickCount64() - start) / (Seconds * 1000);
+		if (targets.empty() || !start || black <= 0)
+			return false;
+		uint32_t index = 0;
+		XrSwapchainImageWaitInfo wait{ XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO };
+		wait.timeout = XR_INFINITE_DURATION;
+		if (XR_FAILED(xrAcquireSwapchainImage(chain.handle, nullptr, &index)) || XR_FAILED(xrWaitSwapchainImage(chain.handle, &wait)))
+			return false;
+		const float color[4] = { 0, 0, 0, std::min(black, 1.0f) };
+		s_context->ClearRenderTargetView(targets[index].Get(), color);
+		if (XR_FAILED(xrReleaseSwapchainImage(chain.handle, nullptr)))
+			return false;
+		layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+		layer.space = headSpace;
+		layer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+		layer.subImage.swapchain = chain.handle;
+		layer.subImage.imageRect.extent = { 16, 16 };
+		layer.pose = { { 0, 0, 0, 1 }, { 0, 0, -1 } };
+		layer.size = { 8, 8 };
+		return true;
 	}
 
 	bool CreateDevice11()
@@ -319,9 +386,11 @@ namespace
 			}
 			s_displayTime = frame.predictedDisplayTime;
 			s_running = true;
-
+			const bool screenBefore = isScreen;
 			if (UpdateSwapchains(view, isScreen, visibleHeight, aspect))
 			{
+				if (haveImage && isScreen != screenBefore)
+					s_fade.Start();
 				haveImage = true;
 				newImages++;
 			}
@@ -365,13 +434,15 @@ namespace
 			screen.pose = screenPose;
 			screen.size = { ScreenWidth, ScreenWidth / aspect };
 
-			const auto layer = isScreen ? (const XrCompositionLayerBaseHeader*)&screen : (const XrCompositionLayerBaseHeader*)&world;
+			XrCompositionLayerQuad fade{ XR_TYPE_COMPOSITION_LAYER_QUAD };
+			const XrCompositionLayerBaseHeader* const layers[] = { isScreen ? (const XrCompositionLayerBaseHeader*)&screen :
+				(const XrCompositionLayerBaseHeader*)&world, (const XrCompositionLayerBaseHeader*)&fade };
 			const bool show = haveImage && frame.shouldRender && (!isScreen || wasScreen);
 			XrFrameEndInfo end{ XR_TYPE_FRAME_END_INFO };
 			end.displayTime = frame.predictedDisplayTime;
 			end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-			end.layerCount = show ? 1 : 0;
-			end.layers = &layer;
+			end.layerCount = show ? s_fade.Update(fade) ? 2 : 1 : 0;
+			end.layers = layers;
 			if (!Ok(xrEndFrame(s_session, &end), "xrEndFrame"))
 				haveImage = false; // don't repeat a rejected layer
 
@@ -414,7 +485,11 @@ namespace
 		spd::log()->info("[VR] headset recommends {}x{} per eye", config[0].recommendedImageRectWidth, config[0].recommendedImageRectHeight);
 
 		if (CreateDevice11() && OpenSharedTextures() && CreateSession())
+		{
+			if (!s_fade.Create())
+				spd::log()->warn("[VR] cuts to the virtual screen won't fade");
 			SessionLoop();
+		}
 		spd::log()->info("[VR] headset session ended");
 	}
 
