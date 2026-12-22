@@ -203,9 +203,10 @@ namespace
 		bool active = false;
 		Vec from;
 		float x, z, length; // direction
+		bool walking;
 	} s_follow;
 
-	void FollowPlayer(cPlayer* player)
+	void FollowPlayer(cPlayer* player, bool walking)
 	{
 		constexpr float Slack = 40, MaxStep = 100;
 		const XrVector3f eye = GetEyeOffset(s_view);
@@ -213,7 +214,7 @@ namespace
 		const float away = std::hypot(x, z);
 		if (away <= Slack)
 			return;
-		s_follow = { true, player->pos_94, x / away, z / away, std::min(away - Slack, MaxStep) };
+		s_follow = { true, player->pos_94, x / away, z / away, std::min(away - Slack, MaxStep), walking };
 		player->pos_94.x += s_follow.x * s_follow.length;
 		player->pos_94.z += s_follow.z * s_follow.length;
 	}
@@ -224,9 +225,14 @@ namespace
 			return;
 		s_follow.active = false;
 		const Vec pos = PlayerPtr()->pos_94;
-		const float moved = std::clamp((pos.x - s_follow.from.x) * s_follow.x + (pos.z - s_follow.from.z) * s_follow.z, 0.0f, s_follow.length);
+		const float dx = pos.x - s_follow.from.x, dz = pos.z - s_follow.from.z;
+		const float along = std::clamp(dx * s_follow.x + dz * s_follow.z, 0.0f, s_follow.length);
+		// Standing, the character can also slide along a wall. If the view slid along, the character would never catch up with
+		// it. While walking, walls push back the walking too, so it can't be told apart.
+		const float side = s_follow.walking ? 0 : std::clamp(dz * s_follow.x - dx * s_follow.z, -s_follow.length, s_follow.length);
+		const float x = along * s_follow.x - side * s_follow.z, z = along * s_follow.z + side * s_follow.x;
 		const XrVector3f eye = GetEyeOffset(s_view);
-		SetEyeOffset(s_view, { eye.x - s_follow.x * moved, 0, eye.z - s_follow.z * moved });
+		SetEyeOffset(s_view, { eye.x - x, 0, eye.z - z });
 	}
 
 	// Position the player's room is centred on
@@ -358,7 +364,7 @@ namespace
 			player->pos_94.x = before.x + std::sin(s_headYaw - direction) * length;
 			player->pos_94.z = before.z + std::cos(s_headYaw - direction) * length;
 		}
-		FollowPlayer(player);
+		FollowPlayer(player, moving);
 	}
 
 	// How far the character's arms are raised, from -1 to 1
@@ -392,7 +398,7 @@ namespace
 		if (s_handAims) // the stick doesn't aim
 		{
 			player->ang_A0.y = s_handYaw;
-			return FollowPlayer(player);
+			return FollowPlayer(player, false);
 		}
 		constexpr int UpOrDown = 0xC; // direction buttons
 		if (JoyPtr()[0].leftStick_Y_4 || ((int)JoyPtr()[0].on_14 & UpOrDown)) // the gun also sways by itself
@@ -401,7 +407,7 @@ namespace
 		const float side = WrapAngle(player->ang_A0.y - s_headYaw);
 		if (std::abs(side) > Free)
 			TurnRoom(side - std::copysign(Free, side));
-		FollowPlayer(player);
+		FollowPlayer(player, false);
 	}
 
 	template<int State>
