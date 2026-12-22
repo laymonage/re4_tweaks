@@ -31,13 +31,64 @@ namespace
 
 	void** s_loadScreen; // cCard*, only exists while the load or save screen is open
 
+	constexpr uint32_t HeadPart = 4, ChestPart = 2; // the same for all playable characters' skeletons
+
+	cParts* GetPart(cModel* model, uint32_t index)
+	{
+		cParts* part = model->childParts_F4;
+		while (part && index--)
+			part = part->nextParts_F4;
+		return part;
+	}
+
+	// cPlayer::r_no_1_FD, while r_no_0_FC is 0
+	enum PlayerState : uint8_t { Idle, Walk, Back, Run, Turn, Turn180, Weapon, Knife = 11, Ladder = 16 };
+
+	bool IsScopeCamera()
+	{
+		const uint8_t mode = CamCtrl->r0_34;
+		return mode == 0xC || mode == 0x10 || mode == 0x12; // binoculars, scope, mounted gun
+	}
+
+	// Whether the view is through the character's eyes. The game's own camera is used for scopes, ladders, and scripted
+	// moments in which the player has no control.
+	bool IsFirstPerson()
+	{
+		cPlayer* player = PlayerPtr();
+		if (!re4t::cfg->bVRFirstPerson || !player || !GetPart(player, HeadPart) || IsScopeCamera())
+			return false;
+		if (player->r_no_0_FC == 0)
+		{
+			if (player->r_no_1_FD == Ladder)
+				return false;
+			if (player->r_no_1_FD <= Weapon || player->r_no_1_FD == Knife)
+				return true;
+		}
+		switch (CamCtrl->r0_34)
+		{
+		case 0xA: // follows the player
+		case 0xB: // looks at the player on the ground
+		case 0xD: // looks down at an enemy
+		case 0xF: // pushing something
+		case 0x11: // moves with an animation
+			return true;
+		}
+		return false;
+	}
+
+	// Cameras that move by themselves are shown like a film, not from inside
+	bool IsGameCamera()
+	{
+		return re4t::cfg->bVRFirstPerson ? !IsFirstPerson() : IsScopeCamera();
+	}
+
 	bool UseVirtualScreen()
 	{
 		GLOBAL_WK* pG = GlobalPtr();
 		const auto routine = (GLOBAL_WK::Routine0)pG->Rno0_20;
 		const bool inWorld = routine == GLOBAL_WK::Routine0::MainLoop || (s_paused && routine == GLOBAL_WK::Routine0::Option);
 		return !inWorld || !PlayerPtr() ||
-			SubScreenWk->open_flag_2C != 0 || *s_loadScreen ||
+			SubScreenWk->open_flag_2C != 0 || *s_loadScreen || IsGameCamera() ||
 			FlagIsSet(pG->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_MOVIE_ON)) ||
 			FlagIsSet(pG->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_MOVIE2_ON)) ||
 			EvtMgr->IsAliveEvt(EvtMgr->NowExeEvtName_1C, 0, AliveEvtType::AliveEvtTypeNormal);
@@ -54,23 +105,6 @@ namespace
 	}
 
 	float FrameSeconds() { return GlobalPtr()->deltaTime_70 / 30.0f; }
-
-	constexpr uint32_t HeadPart = 4, ChestPart = 2; // the same for all playable characters' skeletons
-
-	cParts* GetPart(cModel* model, uint32_t index)
-	{
-		cParts* part = model->childParts_F4;
-		while (part && index--)
-			part = part->nextParts_F4;
-		return part;
-	}
-
-	// Scripted cameras and scopes stay as they are
-	bool IsFirstPerson()
-	{
-		constexpr uint8_t FollowPlayer = 0xA;
-		return re4t::cfg->bVRFirstPerson && PlayerPtr() && CamCtrl->r0_34 == FollowPlayer && GetPart(PlayerPtr(), HeadPart);
-	}
 
 	// Position of the character's eyes, and the direction the body faces
 	void GetBodyView(Vec& eye, float& yaw)
@@ -114,7 +148,6 @@ namespace
 
 		cPlayer* player = PlayerPtr();
 		const uint32_t* stop = GlobalPtr()->flags_STOP_0_170;
-		constexpr uint8_t Weapon = 6; // the stick can be aiming
 		if (player->r_no_0_FC != 0 || player->r_no_1_FD >= Weapon || (stop[0] & 0x90000000)) // SPF_KEY, SPF_PL
 			return;
 
