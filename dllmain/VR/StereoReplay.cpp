@@ -12,6 +12,7 @@
 #include "../Patches.h"
 #include "StereoReplay.h"
 #include "VRCamera.h"
+#include "VRMath.h"
 #include "XRSession.h"
 
 // The game thread records GX calls into a queue; GX_RenderThread swaps the two queues and plays the finished one.
@@ -23,6 +24,10 @@
 
 namespace
 {
+	using re4t::vr::operator+;
+	using re4t::vr::operator-;
+	using re4t::vr::operator*;
+
 	constexpr uint32_t QueueCapacity = 0x300000;
 
 	struct Queue
@@ -310,33 +315,117 @@ namespace
 		s_device->SetRenderState(D3DRS_SCISSORTESTENABLE, scissor);
 	}
 
+	constexpr float PanelDistance = 2.5f, PanelHalfWidth = 1.75f; // metres
+	constexpr float VisibleLines = 336.0f, ScreenAspect = 4.0f / 3.0f;
+
+	// The HUD, menus and messages are drawn on a panel that stays put in the room, so text is steady to read. It only moves
+	// back in front of the player once they look or step well away from it.
+	class Panel
+	{
+		float yaw = 0, pitch = 0;
+		XrVector3f origin = {}; // where the player's head was
+		bool following = false;
+		Clock::time_point last = {};
+
+	public:
+		// Relative to the head, in metres
+		XrVector3f center, right, up;
+
+		void Update(const XrPosef& head)
+		{
+			const XrVector3f forward = re4t::vr::Rotate(head.orientation, { 0, 0, -1 });
+			const float headYaw = std::atan2(-forward.x, -forward.z);
+			const float headPitch = std::asin(std::clamp(forward.y, -1.0f, 1.0f));
+			const auto now = Clock::now();
+			const float dt = float(Ms(last, now) / 1000.0);
+			last = now;
+			if (dt > 0.5f) // it wasn't being shown
+			{
+				yaw = headYaw;
+				pitch = headPitch;
+				origin = head.position;
+				following = false;
+			}
+
+			const float dYaw = std::remainder(headYaw - yaw, 6.2831853f), dPitch = headPitch - pitch;
+			const XrVector3f move = head.position - origin;
+			const float distance = std::sqrt(move.x * move.x + move.y * move.y + move.z * move.z);
+			if (std::abs(dYaw) > 0.45f || std::abs(dPitch) > 0.35f || distance > 0.3f)
+				following = true;
+			else if (std::abs(dYaw) < 0.03f && std::abs(dPitch) < 0.03f && distance < 0.03f)
+				following = false;
+			if (following)
+			{
+				const float t = 1 - std::exp(-4 * dt);
+				yaw += dYaw * t;
+				pitch += dPitch * t;
+				origin = origin + move * t;
+			}
+
+			const float sy = std::sin(yaw / 2), cy = std::cos(yaw / 2), sp = std::sin(pitch / 2), cp = std::cos(pitch / 2);
+			const XrQuaternionf facing = { cy * sp, sy * cp, -sy * sp, cy * cp }; // yaw, then pitch
+			const XrQuaternionf toHead = re4t::vr::Conjugate(head.orientation);
+			center = re4t::vr::Rotate(toHead, origin + re4t::vr::Rotate(facing, { 0, 0, -PanelDistance }) - head.position);
+			right = re4t::vr::Rotate(toHead, re4t::vr::Rotate(facing, { 1, 0, 0 }));
+			up = re4t::vr::Rotate(toHead, re4t::vr::Rotate(facing, { 0, 1, 0 }));
+		}
+	} s_panel;
+
 	// How one eye sees the frame
 	struct EyeView
 	{
-		float x = 0, y = 0;             // projection scale
-		float shiftX = 0, shiftY = 0;   // projection centre
-		float eyeX = 0;                 // game units
-		float panelWidth, panelHeight;  // where 2D elements go: half size of a panel at a distance of 1
+		float x = 0, y = 0;           // projection scale
+		float shiftX = 0, shiftY = 0; // projection centre
+		float eyeX = 0;               // game units
+		float panel[3][3];            // takes the game's screen (x, y, w) to the panel as this eye sees it
+		float clip[4][4];             // edges of the panel's visible part
 	};
-	constexpr float PanelDistance = 2000.0f, PanelHalfWidth = 0.75f, VisibleLines = 336.0f, ScreenAspect = 4.0f / 3.0f;
 
 	EyeView MakeEyeView(const re4t::vr::View& view, int eye)
 	{
 		const XrFovf& f = view.fov[eye];
 		const float l = std::tan(f.angleLeft), r = std::tan(f.angleRight), u = std::tan(f.angleUp), d = std::tan(f.angleDown);
-		return { 2 / (r - l), 2 / (u - d), (r + l) / (r - l), (u + d) / (u - d), view.eyeX[eye] * re4t::vr::UnitsPerMetre, PanelHalfWidth, PanelHalfWidth / ScreenAspect };
+		EyeView e = { 2 / (r - l), 2 / (u - d), (r + l) / (r - l), (u + d) / (u - d), view.eyeX[eye] * re4t::vr::UnitsPerMetre };
+
+		// w is made larger than the game's own, so depth stays in range when part of the panel is nearer than its centre
+		constexpr float s = 2 / PanelDistance;
+		XrVector3f center = s_panel.center;
+		center.x -= view.eyeX[eye];
+		const XrVector3f columns[3] = { s_panel.right * (PanelHalfWidth * s), s_panel.up * (PanelHalfWidth / ScreenAspect * s), center * s };
+		auto& p = e.panel;
+		for (int c = 0; c < 3; c++)
+		{
+			const XrVector3f& v = columns[c];
+			p[0][c] = e.x * v.x + e.shiftX * v.z;
+			p[1][c] = e.y * v.y + e.shiftY * v.z;
+			p[2][c] = -v.z;
+		}
+
+		// Inverse (up to a positive factor), to express the panel's edges in this eye's clip space
+		float inv[3][3];
+		for (int i = 0; i < 3; i++)
+			for (int j = 0; j < 3; j++)
+				inv[i][j] = p[(j + 1) % 3][(i + 1) % 3] * p[(j + 2) % 3][(i + 2) % 3] - p[(j + 1) % 3][(i + 2) % 3] * p[(j + 2) % 3][(i + 1) % 3];
+		const float sign = p[0][0] * inv[0][0] + p[0][1] * inv[1][0] + p[0][2] * inv[2][0] < 0 ? -1.0f : 1.0f;
+		const float edges[4][3] = { { 1, 0, 1 }, { -1, 0, 1 }, { 0, 1, VisibleLines / 448.0f }, { 0, -1, VisibleLines / 448.0f } };
+		for (int i = 0; i < 4; i++)
+		{
+			float plane[3] = {};
+			for (int j = 0; j < 3; j++)
+				for (int k = 0; k < 3; k++)
+					plane[j] += sign * edges[i][k] * inv[k][j];
+			const float all[4] = { plane[0], plane[1], 0, plane[2] };
+			memcpy(e.clip[i], all, sizeof(all));
+		}
+		return e;
 	}
 
 	// Hides whatever the game draws outside the visible part of its screen, such as the letterbox bars
-	void ClipToPanel(bool enable, float scaleX, float moveX, float scaleY, float moveY)
+	void ClipToPanel(const EyeView* e)
 	{
-		s_device->SetRenderState(D3DRS_CLIPPLANEENABLE, enable ? 0xF : 0);
-		if (!enable)
-			return;
-		scaleY *= VisibleLines / 448.0f;
-		const float planes[4][4] = { { 1, 0, 0, scaleX - moveX }, { -1, 0, 0, scaleX + moveX }, { 0, 1, 0, scaleY - moveY }, { 0, -1, 0, scaleY + moveY } };
-		for (int i = 0; i < 4; i++)
-			s_device->SetClipPlane(i, planes[i]);
+		s_device->SetRenderState(D3DRS_CLIPPLANEENABLE, e ? 0xF : 0);
+		for (int i = 0; e && i < 4; i++)
+			s_device->SetClipPlane(i, e->clip[i]);
 	}
 
 	// Fades and full-screen filters are drawn with a depth range of 10000 or more, 2D elements with 100
@@ -357,18 +446,17 @@ namespace
 			memcpy(m, world, sizeof(world));
 		}
 		else if (isPanel && IsFullScreen(cmd))
-			ClipToPanel(false, 0, 0, 0, 0);
+			ClipToPanel(nullptr);
 		else if (isPanel)
 		{
-			// Scale and move the finished picture to where a panel in front of the player would be
-			const float scaleX = e.x * e.panelWidth, moveX = -e.shiftX - e.x * e.eyeX / PanelDistance;
-			const float scaleY = e.y * e.panelHeight, moveY = -e.shiftY;
 			for (int c = 0; c < 4; c++)
 			{
-				m[0][c] = scaleX * m[0][c] + moveX * m[3][c];
-				m[1][c] = scaleY * m[1][c] + moveY * m[3][c];
+				const float x = m[0][c], y = m[1][c], w = m[3][c];
+				m[0][c] = e.panel[0][0] * x + e.panel[0][1] * y + e.panel[0][2] * w;
+				m[1][c] = e.panel[1][0] * x + e.panel[1][1] * y + e.panel[1][2] * w;
+				m[3][c] = e.panel[2][0] * x + e.panel[2][1] * y + e.panel[2][2] * w;
 			}
-			ClipToPanel(true, scaleX, moveX, scaleY, moveY);
+			ClipToPanel(&e);
 		}
 	}
 
@@ -523,6 +611,7 @@ namespace
 			static uint32_t frame = 0;
 			const bool save = s_mode == re4t::vr::ReplayTest::Simulated && ++frame % 120 == 0;
 			const re4t::vr::View current = *view;
+			s_panel.Update(current.head);
 			const D3DCOLOR clearColor = *s_pClearColor;
 			const float clearZ = *s_pClearZ;
 			CopyTexState copyTexEnd;
@@ -536,7 +625,7 @@ namespace
 				}
 				const EyeView eyeView = MakeEyeView(current, eye);
 				PlayPass(q, end, eye, 0, &eyeView);
-				ClipToPanel(false, 0, 0, 0, 0);
+				ClipToPanel(nullptr);
 				if (!eye)
 					copyTexEnd = *s_pCopyTex;
 				re4t::vr::SubmitEye(eye, rt, current);

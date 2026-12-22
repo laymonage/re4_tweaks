@@ -12,6 +12,7 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include "XRSession.h"
+#include "VRMath.h"
 
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -72,12 +73,6 @@ namespace
 			xrResultToString(s_instance, r, name);
 		spd::log()->error("[VR] {} failed: {} ({})", what, name, (int)r);
 		return false;
-	}
-
-	XrVector3f Rotate(const XrQuaternionf& q, const XrVector3f& v)
-	{
-		const XrVector3f t = { 2 * (q.y * v.z - q.z * v.y), 2 * (q.z * v.x - q.x * v.z), 2 * (q.x * v.y - q.y * v.x) };
-		return { v.x + q.w * t.x + q.y * t.z - q.z * t.y, v.y + q.w * t.y + q.z * t.x - q.x * t.z, v.z + q.w * t.z + q.x * t.y - q.y * t.x };
 	}
 
 	bool CreateInstance()
