@@ -11,7 +11,9 @@
 #define XR_USE_GRAPHICS_API_D3D11
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
+#include "../Settings.h"
 #include "XRSession.h"
+#include "XRInput.h"
 #include "VRMath.h"
 
 #pragma comment(lib, "dxgi.lib")
@@ -47,6 +49,7 @@ namespace
 	std::atomic<bool> s_haveSlots = false;
 
 	bool s_simulated = false;
+	bool s_hasActions = false;
 	std::atomic<bool> s_running = false;
 	std::atomic<XrTime> s_displayTime = 0;
 	std::atomic<bool> s_recentred = false;
@@ -95,13 +98,19 @@ namespace
 	bool CreateInstance()
 	{
 		XrInstanceCreateInfo info{ XR_TYPE_INSTANCE_CREATE_INFO };
-		const char* extensions[] = { XR_KHR_D3D11_ENABLE_EXTENSION_NAME };
+		const char* extensions[] = { XR_KHR_D3D11_ENABLE_EXTENSION_NAME, nullptr };
+		if (re4t::cfg->bVRMotionControllers)
+			extensions[1] = FrameControllerExtension();
 		strcpy_s(info.applicationInfo.applicationName, "Resident Evil 4 VR");
 		strcpy_s(info.applicationInfo.engineName, "re4_tweaks");
 		info.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-		info.enabledExtensionCount = 1;
+		info.enabledExtensionCount = extensions[1] ? 2 : 1;
 		info.enabledExtensionNames = extensions;
-		return Ok(xrCreateInstance(&info, &s_instance), "xrCreateInstance");
+		if (!Ok(xrCreateInstance(&info, &s_instance), "xrCreateInstance"))
+			return false;
+		if (re4t::cfg->bVRMotionControllers)
+			s_hasActions = CreateActions(s_instance, extensions[1] != nullptr);
+		return true;
 	}
 
 	bool Fade::Create()
@@ -241,6 +250,8 @@ namespace
 		info.systemId = s_system;
 		if (!Ok(xrCreateSession(s_instance, &info, &s_session), "xrCreateSession"))
 			return false;
+		if (s_hasActions)
+			s_hasActions = AttachActions(s_session);
 		XrReferenceSpaceCreateInfo space{ XR_TYPE_REFERENCE_SPACE_CREATE_INFO };
 		space.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
 		space.poseInReferenceSpace.orientation.w = 1;
@@ -331,6 +342,19 @@ namespace
 		return ok;
 	}
 
+	void LogHands()
+	{
+		Hand hands[2];
+		ReadHands(s_space, s_displayTime, hands);
+		for (int i = 0; i < 2; i++)
+		{
+			const Hand& h = hands[i];
+			const XrVector3f& p = h.grip.position;
+			spd::log()->info("[VR]   {} controller: {}, at {:.2f} {:.2f} {:.2f}, trigger {:.2f}, grip {:.2f}, stick {:.2f} {:.2f}, buttons {:#x}", i ? "right" : "left",
+				h.tracked ? "tracked" : "not tracked", p.x, p.y, p.z, h.trigger, h.squeeze, h.stick.x, h.stick.y, h.buttons);
+		}
+	}
+
 	void SessionLoop()
 	{
 		bool begun = false, haveImage = false, isScreen = false, wasScreen = false;
@@ -393,6 +417,8 @@ namespace
 				return;
 			}
 			s_displayTime = frame.predictedDisplayTime;
+			if (s_hasActions)
+				SyncActions();
 			s_running = true;
 			if (recentreTime && s_displayTime >= recentreTime)
 			{
@@ -466,6 +492,8 @@ namespace
 			{
 				const double seconds = (GetTickCount64() - lastLog) / 1000.0;
 				spd::log()->info("[VR] headset {:.1f} Hz, {:.1f} new images per second, {} dropped, {}", frames / seconds, newImages / seconds, s_dropped.exchange(0), !show ? "nothing shown" : isScreen ? "virtual screen" : "world");
+				if (s_hasActions)
+					LogHands();
 				frames = newImages = 0;
 				lastLog = GetTickCount64();
 			}

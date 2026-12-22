@@ -190,6 +190,7 @@ public:
 	bool bVRFirstPerson = true;
 	bool bVRCinemaPans = true;
 	int iVRCinemaActions = 1;
+	bool bVRMotionControllers = false;
 	float fVRSnapTurnAngle = 45.0f;
 	float fVRSmoothTurnSpeed = 120.0f;
 
