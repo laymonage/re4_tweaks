@@ -16,6 +16,7 @@ namespace re4t::vr
 		XrFovf fov[2];
 	};
 
+	// Call from the render thread between frames; the images get the size of its current target.
 	// simulated: no headset, a slowly turning fake head instead (for tests)
 	void StartSession(IDirect3DDevice9* device, bool simulated);
 	bool IsSessionRunning();

@@ -24,9 +24,13 @@ namespace
 	constexpr XrTime PredictAhead = 30'000'000; // ns; a frame is recorded, then drawn, then picked up by the session thread
 	constexpr float ScreenDistance = 2.5f, ScreenWidth = 3.6f; // metres
 
-	// The game writes one slot while the session thread reads another and a third waits for the GPU
+	// Images travel from the game to the session thread through these. The GPU can be more than a frame behind, so several
+	// can be waiting for it, and none may be replaced before it is finished or the headset would never get a new image.
+	enum class SlotState { Free, Writing, Drawing, Reading };
 	struct Slot
 	{
+		SlotState state = SlotState::Free;
+		uint32_t sequence = 0;
 		ComPtr<IDirect3DTexture9> tex9[2];
 		ComPtr<IDirect3DSurface9> surface9[2];
 		ComPtr<ID3D11Texture2D> tex11[2];
@@ -34,9 +38,10 @@ namespace
 		View view;
 		bool isScreen;
 		float visibleHeight;
-	} s_slots[3];
+	} s_slots[4];
 	std::mutex s_slotMutex;
-	int s_writing = -1, s_pending = -1, s_ready = -1, s_reading = -1;
+	Slot* s_writing = nullptr; // render thread only
+	std::atomic<uint32_t> s_dropped = 0;
 	UINT s_width = 0, s_height = 0;
 	std::atomic<bool> s_haveSlots = false;
 
@@ -217,20 +222,27 @@ namespace
 	// Copies the newest finished images into the swapchains, if there are new ones
 	bool UpdateSwapchains(View& view, bool& isScreen, float& visibleHeight)
 	{
+		Slot* newest = nullptr;
 		{
 			std::lock_guard lock(s_slotMutex);
-			if (s_pending >= 0 && s_slots[s_pending].done->GetData(nullptr, 0, 0) == S_OK)
+			for (auto& s : s_slots)
 			{
-				s_ready = s_pending;
-				s_pending = -1;
+				if (s.state != SlotState::Drawing || s.done->GetData(nullptr, 0, 0) != S_OK || (newest && (int32_t)(s.sequence - newest->sequence) < 0))
+					continue;
+				if (newest)
+					newest->state = SlotState::Free;
+				newest = &s;
 			}
-			if (s_ready < 0)
+			if (!newest)
 				return false;
-			s_reading = s_ready;
-			s_ready = -1;
+			// Older ones that finished out of turn are no longer wanted
+			for (auto& s : s_slots)
+				if (s.state == SlotState::Drawing && (int32_t)(s.sequence - newest->sequence) < 0)
+					s.state = SlotState::Free;
+			newest->state = SlotState::Reading;
 		}
 
-		const Slot& slot = s_slots[s_reading];
+		const Slot& slot = *newest;
 		view = slot.view;
 		isScreen = slot.isScreen;
 		visibleHeight = slot.visibleHeight;
@@ -251,7 +263,7 @@ namespace
 		s_context->Flush();
 
 		std::lock_guard lock(s_slotMutex);
-		s_reading = -1;
+		newest->state = SlotState::Free;
 		return ok;
 	}
 
@@ -371,7 +383,7 @@ namespace
 			if (GetTickCount64() - lastLog >= 5000)
 			{
 				const double seconds = (GetTickCount64() - lastLog) / 1000.0;
-				spd::log()->info("[VR] headset {:.1f} Hz, {:.1f} new images per second, {}", frames / seconds, newImages / seconds, !show ? "nothing shown" : isScreen ? "virtual screen" : "world");
+				spd::log()->info("[VR] headset {:.1f} Hz, {:.1f} new images per second, {} dropped, {}", frames / seconds, newImages / seconds, s_dropped.exchange(0), !show ? "nothing shown" : isScreen ? "virtual screen" : "world");
 				frames = newImages = 0;
 				lastLog = GetTickCount64();
 			}
@@ -380,6 +392,7 @@ namespace
 
 	void SessionThread()
 	{
+		spd::log()->info("[VR] starting OpenXR");
 		if (!LoadLibraryA("openxr_loader.dll"))
 		{
 			spd::log()->error("[VR] openxr_loader.dll is missing, it belongs next to dinput8.dll");
@@ -404,8 +417,6 @@ namespace
 		xrEnumerateViewConfigurationViews(s_instance, s_system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &n, config);
 		spd::log()->info("[VR] headset recommends {}x{} per eye", config[0].recommendedImageRectWidth, config[0].recommendedImageRectHeight);
 
-		while (!s_haveSlots)
-			Sleep(50); // the image size is known once the game draws its first frame
 		if (CreateDevice11() && OpenSharedTextures() && CreateSession())
 			SessionLoop();
 		spd::log()->info("[VR] headset session ended");
@@ -453,26 +464,30 @@ namespace
 		if (eye == 0)
 		{
 			std::lock_guard lock(s_slotMutex);
-			for (s_writing = 0; s_writing < 3; s_writing++)
-				if (s_writing != s_pending && s_writing != s_ready && s_writing != s_reading)
-					break;
-			if (s_writing == 3)
-				s_writing = -1; // the GPU is behind, drop this frame
+			if (s_writing)
+				s_writing->state = SlotState::Free; // the previous frame was never completed
+			s_writing = nullptr;
+			for (auto& s : s_slots)
+				if (s.state == SlotState::Free)
+					s_writing = &s;
+			if (s_writing)
+				s_writing->state = SlotState::Writing;
+			else
+				s_dropped++; // the GPU is too far behind
 		}
-		return s_writing >= 0 && SUCCEEDED(s_device9->StretchRect(image, nullptr, s_slots[s_writing].surface9[eye].Get(), nullptr, D3DTEXF_NONE));
+		return s_writing && SUCCEEDED(s_device9->StretchRect(image, nullptr, s_writing->surface9[eye].Get(), nullptr, D3DTEXF_NONE));
 	}
 
 	void Finish()
 	{
-		Slot& slot = s_slots[s_writing];
-		slot.done->Issue(D3DISSUE_END);
-		slot.done->GetData(nullptr, 0, D3DGETDATA_FLUSH);
+		static uint32_t sequence = 0;
+		s_writing->done->Issue(D3DISSUE_END);
+		s_writing->done->GetData(nullptr, 0, D3DGETDATA_FLUSH);
 
 		std::lock_guard lock(s_slotMutex);
-		if (s_pending >= 0 && s_slots[s_pending].done->GetData(nullptr, 0, 0) == S_OK)
-			s_ready = s_pending; // keep it available while the new one is being drawn
-		s_pending = s_writing;
-		s_writing = -1;
+		s_writing->sequence = ++sequence;
+		s_writing->state = SlotState::Drawing;
+		s_writing = nullptr;
 	}
 }
 
@@ -483,8 +498,12 @@ void re4t::vr::StartSession(IDirect3DDevice9* device, bool simulated)
 	s_device9 = device;
 	s_simulated = simulated;
 	if (simulated)
+	{
 		s_running = true;
-	else
+		return;
+	}
+	ComPtr<IDirect3DSurface9> target;
+	if (SUCCEEDED(device->GetRenderTarget(0, &target)) && CreateSlots(target.Get()))
 		std::thread(SessionThread).detach();
 }
 
@@ -514,8 +533,8 @@ void re4t::vr::SubmitEye(int eye, IDirect3DSurface9* image, const View& view)
 {
 	if (s_simulated || !Copy(eye, image) || eye == 0)
 		return;
-	s_slots[s_writing].view = view;
-	s_slots[s_writing].isScreen = false;
+	s_writing->view = view;
+	s_writing->isScreen = false;
 	Finish();
 }
 
@@ -523,7 +542,7 @@ void re4t::vr::SubmitScreen(IDirect3DSurface9* image, float visibleHeight)
 {
 	if (s_simulated || !Copy(0, image))
 		return;
-	s_slots[s_writing].isScreen = true;
-	s_slots[s_writing].visibleHeight = visibleHeight;
+	s_writing->isScreen = true;
+	s_writing->visibleHeight = visibleHeight;
 	Finish();
 }
