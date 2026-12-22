@@ -22,12 +22,18 @@ namespace
 
 	void(__fastcall* CameraControl_Check_orig)(void* self, void* edx);
 	void(__fastcall* VIEW_move_orig)(void* self, void* edx);
+	void(__cdecl* TaskScheduler_orig)();
+	void* s_viewObject = nullptr;
+	bool s_cameraMoved = false;
+	bool s_paused = false; // paused in the world, which stays visible behind the options menu
 
 	bool UseVirtualScreen()
 	{
 		GLOBAL_WK* pG = GlobalPtr();
-		return pG->Rno0_20 != (uint8_t)GLOBAL_WK::Routine0::MainLoop || !PlayerPtr() ||
-			SubScreenWk->open_flag_2C != 0 || OptionOpenFlag() ||
+		const auto routine = (GLOBAL_WK::Routine0)pG->Rno0_20;
+		const bool inWorld = routine == GLOBAL_WK::Routine0::MainLoop || (s_paused && routine == GLOBAL_WK::Routine0::Option);
+		return !inWorld || !PlayerPtr() ||
+			SubScreenWk->open_flag_2C != 0 ||
 			FlagIsSet(pG->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_MOVIE_ON)) ||
 			FlagIsSet(pG->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_MOVIE2_ON)) ||
 			EvtMgr->IsAliveEvt(EvtMgr->NowExeEvtName_1C, 0, AliveEvtType::AliveEvtTypeNormal);
@@ -90,19 +96,24 @@ namespace
 		cam.ProjMat_64[1][1] = 1.0f / tanHalf;
 	}
 
-	void __fastcall CameraControl_Check_hook(void* self, void* edx)
+	void RestoreCamera()
 	{
 		if (s_changed)
-		{
 			memcpy(&GlobalPtr()->Camera_74, &s_original, sizeof(s_original));
-			s_changed = false;
-		}
+		s_changed = false;
+	}
+
+	void __fastcall CameraControl_Check_hook(void* self, void* edx)
+	{
+		RestoreCamera();
 		CameraControl_Check_orig(self, edx);
 	}
 
 	// Last step of CameraMove: the camera is final, and the culling volume is about to be built from it
 	void __fastcall VIEW_move_hook(void* self, void* edx)
 	{
+		s_viewObject = self;
+		s_cameraMoved = true;
 		View view;
 		if (IsSessionRunning() && !UseVirtualScreen() && LocateView(view))
 		{
@@ -121,6 +132,22 @@ namespace
 		}
 		VIEW_move_orig(self, edx);
 	}
+
+	// Runs all of the game's logic for a frame. The camera isn't updated while the game is paused, but the player's head
+	// still moves.
+	void __cdecl TaskScheduler_hook()
+	{
+		s_cameraMoved = false;
+		TaskScheduler_orig();
+		if (!s_cameraMoved && s_changed && s_viewObject)
+		{
+			RestoreCamera();
+			s_paused = true;
+			VIEW_move_hook(s_viewObject, nullptr);
+			s_paused = false;
+			s_cameraMoved = false;
+		}
+	}
 }
 
 const View* re4t::vr::FindView(const float mtx[4][4])
@@ -134,14 +161,17 @@ bool re4t::vr::InitCamera()
 {
 	auto start = hook::pattern("53 8B 1D ? ? ? ? 56 57 B9 ? ? ? ? E8 ? ? ? ? A1 ? ? ? ? F7 80");
 	auto end = hook::pattern("83 C4 18 5F 5E B9 ? ? ? ? 5B E9");
-	if (start.size() != 1 || end.size() != 1)
+	auto tasks = hook::pattern("81 60 54 FF FB FF FF E8 ? ? ? ? 68 ? ? ? ? 6A 05 E8");
+	if (start.size() != 1 || end.size() != 1 || tasks.size() != 1)
 	{
-		spd::log()->error("[VR] camera code not found ({} {}), VR stays off", start.size(), end.size());
+		spd::log()->error("[VR] camera code not found ({} {} {}), VR stays off", start.size(), end.size(), tasks.size());
 		return false;
 	}
 	ReadCall(start.get(0).get<uint32_t>(14), CameraControl_Check_orig);
 	InjectHook(start.get(0).get<uint32_t>(14), CameraControl_Check_hook, HookType::Call);
 	ReadCall(end.get(0).get<uint32_t>(11), VIEW_move_orig);
 	InjectHook(end.get(0).get<uint32_t>(11), VIEW_move_hook, HookType::Jump);
+	ReadCall(tasks.get(0).get<uint32_t>(7), TaskScheduler_orig);
+	InjectHook(tasks.get(0).get<uint32_t>(7), TaskScheduler_hook, HookType::Call);
 	return true;
 }
