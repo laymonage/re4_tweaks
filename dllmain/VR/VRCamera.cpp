@@ -44,6 +44,11 @@ namespace
 	// cPlayer::r_no_1_FD, while r_no_0_FC is 0
 	enum PlayerState : uint8_t { Idle, Walk, Back, Run, Turn, Turn180, Weapon, Knife = 11, Ladder = 16 };
 
+	bool IsAiming(const cPlayer* player)
+	{
+		return player->r_no_0_FC == 0 && (player->r_no_1_FD == Weapon || player->r_no_1_FD == Knife);
+	}
+
 	bool IsScopeCamera()
 	{
 		const uint8_t mode = CamCtrl->r0_34;
@@ -76,81 +81,148 @@ namespace
 		return false;
 	}
 
+	bool IsCutscene()
+	{
+		GLOBAL_WK* pG = GlobalPtr();
+		return FlagIsSet(pG->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_MOVIE_ON)) ||
+			FlagIsSet(pG->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_MOVIE2_ON)) ||
+			EvtMgr->IsAliveEvt(EvtMgr->NowExeEvtName_1C, 0, AliveEvtType::AliveEvtTypeNormal);
+	}
+
 	// Cameras that move by themselves are shown like a film, not from inside
 	bool IsGameCamera()
 	{
 		return re4t::cfg->bVRFirstPerson ? !IsFirstPerson() : IsScopeCamera();
 	}
 
+	bool IsInWorld()
+	{
+		const auto routine = (GLOBAL_WK::Routine0)GlobalPtr()->Rno0_20;
+		return PlayerPtr() && (routine == GLOBAL_WK::Routine0::MainLoop || (s_paused && routine == GLOBAL_WK::Routine0::Option));
+	}
+
 	bool UseVirtualScreen()
 	{
-		GLOBAL_WK* pG = GlobalPtr();
-		const auto routine = (GLOBAL_WK::Routine0)pG->Rno0_20;
-		const bool inWorld = routine == GLOBAL_WK::Routine0::MainLoop || (s_paused && routine == GLOBAL_WK::Routine0::Option);
-		return !inWorld || !PlayerPtr() ||
-			SubScreenWk->open_flag_2C != 0 || *s_loadScreen || IsGameCamera() ||
-			FlagIsSet(pG->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_MOVIE_ON)) ||
-			FlagIsSet(pG->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_MOVIE2_ON)) ||
-			EvtMgr->IsAliveEvt(EvtMgr->NowExeEvtName_1C, 0, AliveEvtType::AliveEvtTypeNormal);
+		return !IsInWorld() || SubScreenWk->open_flag_2C != 0 || *s_loadScreen || IsCutscene() || IsGameCamera();
 	}
 
 	// Where the player's head counts as straight ahead at the character's eye height
 	XrPosef s_centre = { { 0, 0, 0, 1 }, { 0, 0, 0 } };
 
-	void Recentre(const View& view)
+	// First person. Directions are the game's: forward is (sin, cos), and turning left increases them.
+	float s_roomYaw = 0;       // which way s_centre faces in the game's world
+	float s_headYaw = 0;       // which way the player looks
+	float s_headTurn = 0;      // how far the head turned since the last frame
+	bool s_align = true;       // face the way the character does, after the game's own camera or a jump to another place
+	View s_view;               // this frame's head pose
+	bool s_steering = false;   // the head and stick control the character this frame
+	constexpr float EyeHeight = 1650, EyeForward = 80, HeadToEyes = 70; // from the feet; from the head bone
+
+	float WrapAngle(float a) { return std::remainder(a, 6.2831853f); }
+
+	XrQuaternionf YawRotation(float yaw) { return { 0, std::sin(yaw / 2), 0, std::cos(yaw / 2) }; }
+
+	float GetYaw(const XrQuaternionf& q)
 	{
-		const XrVector3f forward = Rotate(view.head.orientation, { 0, 0, -1 });
-		const float yaw = std::atan2(-forward.x, -forward.z);
-		s_centre = { { 0, std::sin(yaw / 2), 0, std::cos(yaw / 2) }, view.head.position };
+		XrVector3f forward = Rotate(q, { 0, 0, -1 });
+		if (std::abs(forward.y) > 0.9f) // nearly straight up or down, where the top of the head tells more
+		{
+			const XrVector3f up = Rotate(q, { 0, 1, 0 });
+			forward = up * (forward.y > 0 ? -1.0f : 1.0f);
+		}
+		return std::atan2(-forward.x, -forward.z);
 	}
 
 	float FrameSeconds() { return GlobalPtr()->deltaTime_70 / 30.0f; }
 
-	// Position of the character's eyes, and the direction the body faces
-	void GetBodyView(Vec& eye, float& yaw)
+	// Headset room to game world. OpenXR's forward is -z, the game's is +z.
+	XrVector3f RoomToWorld(const XrVector3f& v) { return Rotate(YawRotation(s_roomYaw + 3.1415927f), v); }
+
+	// The player's eyes relative to the character's feet, ignoring height, in game units
+	XrVector3f GetEyeOffset(const View& view)
+	{
+		const XrVector3f p = Rotate(Conjugate(s_centre.orientation), view.head.position - s_centre.position) * UnitsPerMetre;
+		const XrVector3f w = RoomToWorld({ p.x, 0, p.z });
+		return { w.x + std::sin(s_roomYaw) * EyeForward, 0, w.z + std::cos(s_roomYaw) * EyeForward };
+	}
+
+	void SetEyeOffset(const View& view, const XrVector3f& offset)
+	{
+		const XrVector3f w = { offset.x - std::sin(s_roomYaw) * EyeForward, 0, offset.z - std::cos(s_roomYaw) * EyeForward };
+		const XrVector3f p = Rotate(s_centre.orientation, Rotate(YawRotation(-s_roomYaw - 3.1415927f), w)) * (1 / UnitsPerMetre);
+		s_centre.position.x = view.head.position.x - p.x;
+		s_centre.position.z = view.head.position.z - p.z;
+	}
+
+	// Makes the player's current position the centre, looking in the given direction
+	void Centre(const View& view, float worldYaw, bool height)
+	{
+		const float y = height ? view.head.position.y : s_centre.position.y;
+		s_centre = { YawRotation(GetYaw(view.head.orientation)), { view.head.position.x, y, view.head.position.z } };
+		s_roomYaw = s_headYaw = worldYaw;
+	}
+
+	// Turns the world around the player's eyes
+	void TurnRoom(float angle)
+	{
+		const XrVector3f offset = GetEyeOffset(s_view);
+		s_roomYaw = WrapAngle(s_roomYaw + angle);
+		s_headYaw = WrapAngle(s_headYaw + angle);
+		SetEyeOffset(s_view, offset);
+	}
+
+	// Position the player's room is centred on
+	Vec GetBodyView()
 	{
 		cPlayer* player = PlayerPtr();
-		yaw = player->ang_A0.y;
 		const Vec feet = player->pos_94, head = GetPart(player, HeadPart)->world_70;
 
 		// Following the animated head makes people sick, so while walking and aiming the view is at a fixed place above the
 		// feet. Climbing, falling and being knocked down do move it.
-		constexpr float EyeHeight = 1650, EyeForward = 80, HeadToEyes = 70;
-		const bool steady = player->r_no_0_FC == 0 && player->r_no_1_FD <= 6;
-		Vec target = steady ? Vec(std::sin(yaw) * EyeForward, EyeHeight, std::cos(yaw) * EyeForward) :
-			Vec(head.x - feet.x, head.y - feet.y + HeadToEyes, head.z - feet.z);
+		const bool steady = player->r_no_0_FC == 0 && (player->r_no_1_FD <= Weapon || player->r_no_1_FD == Knife);
+		const Vec fixed(std::sin(s_roomYaw) * EyeForward, EyeHeight, std::cos(s_roomYaw) * EyeForward);
+		const Vec target = steady ? fixed : Vec(head.x - feet.x, head.y - feet.y + HeadToEyes, head.z - feet.z);
 
-		static Vec offset;
+		static Vec moved; // difference from the fixed place
 		static uint32_t lastFrame = 0;
 		const uint32_t frame = GlobalPtr()->frameCounter_530C;
 		const float rate = frame - lastFrame > 30 ? 1.0f : 1 - std::exp(-6 * FrameSeconds());
 		if (frame != lastFrame)
-			offset = Vec(offset.x + (target.x - offset.x) * rate, offset.y + (target.y - offset.y) * rate, offset.z + (target.z - offset.z) * rate);
+			moved = Vec(moved.x + (target.x - fixed.x - moved.x) * rate, moved.y + (target.y - fixed.y - moved.y) * rate, moved.z + (target.z - fixed.z - moved.z) * rate);
 		lastFrame = frame;
-		eye = Vec(feet.x + offset.x, feet.y + offset.y, feet.z + offset.z);
+		return Vec(feet.x + fixed.x + moved.x, feet.y + fixed.y + moved.y, feet.z + fixed.z + moved.z);
 	}
 
-	// Right stick: turn the character, or recentre when held down
-	void UpdateTurning()
+	// Reads the head and the right stick, before the game's logic
+	void UpdateHead()
 	{
-		if (!s_changed || !IsFirstPerson() || !(isController() || re4t::cfg->iVRReplayTest))
+		s_steering = false;
+		if (!s_changed || !IsFirstPerson() || s_align || !LocateView(s_view))
 			return;
+		if (TakeRecentred())
+			Centre(s_view, s_headYaw, true);
 
+		const XrQuaternionf relative = Conjugate(s_centre.orientation) * s_view.head.orientation;
+		const float yaw = WrapAngle(s_roomYaw + GetYaw(relative));
+		s_headTurn = WrapAngle(yaw - s_headYaw);
+		s_headYaw = yaw;
+		s_steering = true;
+
+		if (!isController() && !re4t::cfg->iVRReplayTest)
+			return;
 		const JOY& joy = JoyPtr()[0];
 		static float held = 0;
 		held = (joy.on_14 & JOY_RS) ? held + FrameSeconds() : 0;
-		View view;
-		if (held > 0.5f && LocateView(view))
+		if (held > 0.5f)
 		{
-			Recentre(view);
+			Centre(s_view, s_headYaw, true);
 			held = -1000; // once per press
 		}
 
-		cPlayer* player = PlayerPtr();
-		const uint32_t* stop = GlobalPtr()->flags_STOP_0_170;
-		if (player->r_no_0_FC != 0 || player->r_no_1_FD >= Weapon || (stop[0] & 0x90000000)) // SPF_KEY, SPF_PL
+		// While a weapon is raised the stick can be aiming
+		const cPlayer* player = PlayerPtr();
+		if (player->r_no_0_FC != 0 || player->r_no_1_FD >= Weapon || (GlobalPtr()->flags_STOP_0_170[0] & 0x90000000)) // SPF_KEY, SPF_PL
 			return;
-
 		const int stick = joy.rightStick_X_8;
 		constexpr int Dead = 16, Full = 70, Snap = 40;
 		constexpr float Radians = 3.14159265f / 180;
@@ -162,11 +234,99 @@ namespace
 			else if (std::abs(stick) > Snap && !snapped)
 			{
 				snapped = true;
-				player->ang_A0.y -= std::copysign(re4t::cfg->fVRSnapTurnAngle * Radians, (float)stick);
+				TurnRoom(-std::copysign(re4t::cfg->fVRSnapTurnAngle * Radians, (float)stick));
 			}
 		}
 		else if (std::abs(stick) > Dead)
-			player->ang_A0.y -= std::clamp(stick / (float)Full, -1.0f, 1.0f) * re4t::cfg->fVRSmoothTurnSpeed * Radians * FrameSeconds();
+			TurnRoom(-std::clamp(stick / (float)Full, -1.0f, 1.0f) * re4t::cfg->fVRSmoothTurnSpeed * Radians * FrameSeconds());
+	}
+
+	using PlayerFunc = void(__cdecl*)(cPlayer* player);
+	PlayerFunc s_playerFuncs[Knife + 1];
+
+	// Standing, walking and running. The game turns the character with the stick and walks forward. Here the body turns with
+	// the head, and the stick only decides where the steps go.
+	void MovePlayer(cPlayer* player, PlayerFunc move)
+	{
+		player->ang_A0.y = WrapAngle(player->ang_A0.y + WrapAngle(s_headYaw - player->ang_A0.y) * (1 - std::exp(-12 * FrameSeconds())));
+
+		constexpr uint64_t Forward = 1, Backward = 2, Right = 4, Left = 8, Directions = 0xF;
+		const uint64_t buttons = Key_btn_on();
+		const bool moving = (buttons & Directions) != 0;
+		float x = float(((buttons & Right) != 0) - ((buttons & Left) != 0)), y = float(((buttons & Forward) != 0) - ((buttons & Backward) != 0));
+		const JOY& joy = JoyPtr()[0];
+		if (isController() && std::hypot((float)joy.leftStick_X_0, (float)joy.leftStick_Y_4) > 16) // mouse movement otherwise
+		{
+			x = (float)joy.leftStick_X_0;
+			y = (float)joy.leftStick_Y_4;
+		}
+		const float direction = std::atan2(x, y); // clockwise from straight ahead
+		if (moving)
+			SetKey_btn_on((buttons & ~Directions) | (std::abs(direction) > 2.0f ? Backward : Forward));
+
+		const Vec before = player->pos_94;
+		const float yaw = player->ang_A0.y;
+		move(player);
+		SetKey_btn_on(buttons);
+		if (!isController())
+			TurnRoom(WrapAngle(player->ang_A0.y - yaw)); // the mouse
+		player->ang_A0.y = yaw;
+		if (player->r_no_0_FC != 0 || player->r_no_1_FD > Turn)
+			return;
+
+		if (moving)
+		{
+			const float length = std::hypot(player->pos_94.x - before.x, player->pos_94.z - before.z);
+			player->pos_94.x = before.x + std::sin(s_headYaw - direction) * length;
+			player->pos_94.z = before.z + std::cos(s_headYaw - direction) * length;
+		}
+
+		// The body follows when the player really steps away from it. The game's collision checks come later, so walls hold it
+		// back, and the view with it.
+		constexpr float Reach = 250, MaxStep = 100;
+		const XrVector3f eye = GetEyeOffset(s_view);
+		const float awayX = eye.x - std::sin(s_headYaw) * EyeForward, awayZ = eye.z - std::cos(s_headYaw) * EyeForward;
+		const float away = std::hypot(awayX, awayZ);
+		if (away > Reach)
+		{
+			const float step = std::min(away - Reach, MaxStep) / away;
+			player->pos_94.x += awayX * step;
+			player->pos_94.z += awayZ * step;
+			SetEyeOffset(s_view, { eye.x - awayX * step, 0, eye.z - awayZ * step });
+		}
+	}
+
+	// The gun turns with the head and with the stick. The view only starts to turn when the stick has moved the gun well to
+	// the side.
+	void AimPlayer(cPlayer* player, PlayerFunc move)
+	{
+		player->ang_A0.y = WrapAngle(player->ang_A0.y + s_headTurn);
+		move(player);
+		constexpr float Free = 0.6f;
+		const float side = WrapAngle(player->ang_A0.y - s_headYaw);
+		if (std::abs(side) > Free)
+			TurnRoom(side - std::copysign(Free, side));
+	}
+
+	template<int State>
+	void __cdecl PlayerState_hook(cPlayer* player)
+	{
+		if (!s_steering || player != PlayerPtr())
+			return s_playerFuncs[State](player);
+
+		if constexpr (State == Weapon || State == Knife)
+			AimPlayer(player, s_playerFuncs[State]);
+		else if constexpr (State == Turn180)
+		{
+			// At once instead of with an animation, which would leave the view behind
+			TurnRoom(3.1415927f);
+			player->ang_A0.y = s_headYaw;
+			player->r_no_1_FD = Idle;
+			player->r_no_2_FE = player->r_no_3_FF = 0;
+			s_playerFuncs[Idle](player);
+		}
+		else
+			MovePlayer(player, s_playerFuncs[State]);
 	}
 
 	// Shrinks the character's head into the chest while the model is prepared for drawing
@@ -429,10 +589,17 @@ namespace
 		}
 		if (IsFirstPerson())
 		{
-			float yaw;
-			GetBodyView(eye, yaw);
-			sinYaw = -std::sin(yaw);
-			cosYaw = -std::cos(yaw);
+			const Vec feet = PlayerPtr()->pos_94;
+			static Vec lastFeet;
+			if (std::hypot(feet.x - lastFeet.x, feet.z - lastFeet.z) > 1500)
+				s_align = true;
+			lastFeet = feet;
+			if (s_align)
+				Centre(view, PlayerPtr()->ang_A0.y, false);
+			s_align = false;
+			eye = GetBodyView();
+			sinYaw = -std::sin(s_roomYaw);
+			cosYaw = -std::cos(s_roomYaw);
 		}
 
 		const XrQuaternionf toCentre = Conjugate(s_centre.orientation);
@@ -499,6 +666,8 @@ namespace
 	{
 		s_viewObject = self;
 		s_cameraMoved = true;
+		if (!IsInWorld() || IsCutscene() || IsGameCamera())
+			s_align = true;
 		View view;
 		if (IsSessionRunning() && !UseVirtualScreen() && LocateView(view))
 		{
@@ -524,7 +693,7 @@ namespace
 	{
 		s_cameraMoved = false;
 		s_pickup = nullptr;
-		UpdateTurning();
+		UpdateHead();
 		TaskScheduler_orig();
 		static bool pausedInWorld = false; // stays set while a screen without the world is open in the pause menu
 		if (s_cameraMoved || s_changed)
@@ -560,17 +729,27 @@ bool re4t::vr::InitCamera()
 	auto scale = hook::pattern("8A 56 40 88 15 ? ? ? ? 8A 46 41 5E A2");
 	auto effects = hook::pattern("F7 40 58 00 00 00 04 8B 88 ? ? ? ? 89 4D FC 75 0A E8");
 	auto loadScreen = hook::pattern("A1 ? ? ? ? 8B F0 85 C0 74 14 8D 88");
+	auto playerFuncs = hook::pattern("0F B6 90 FD 00 00 00 C6 80 70 05 00 00 00 50 8B 04 95 ? ? ? ? FF D0 83 C4 04 5D C3");
 	auto effectSystem = hook::pattern("8B 3D ? ? ? ? 89 7D D4 85 FF 75 11");
 	if (start.size() != 1 || end.size() != 1 || tasks.size() != 1 || trans.size() != 1 || render.size() != 1 ||
 		pickup.size() != 1 || picture.size() != 1 || scale.size() != 1 || effects.size() != 1 || effectSystem.size() != 1 ||
-		loadScreen.size() != 1)
+		loadScreen.size() != 1 || playerFuncs.size() != 1)
 	{
-		spd::log()->error("[VR] camera code not found ({} {} {} {} {} {} {} {} {} {} {}), VR stays off", start.size(), end.size(), tasks.size(),
+		spd::log()->error("[VR] camera code not found ({} {} {} {} {} {} {} {} {} {} {} {}), VR stays off", start.size(), end.size(), tasks.size(),
 			trans.size(), render.size(), pickup.size(), picture.size(), scale.size(),
-			effects.size(), effectSystem.size(), loadScreen.size());
+			effects.size(), effectSystem.size(), loadScreen.size(), playerFuncs.size());
 		return false;
 	}
 	s_loadScreen = *loadScreen.get(0).get<void**>(1);
+	PlayerFunc* const functions = *playerFuncs.get(0).get<PlayerFunc*>(18);
+	const std::pair<PlayerState, PlayerFunc> hooks[] = { { Idle, PlayerState_hook<Idle> }, { Walk, PlayerState_hook<Walk> },
+		{ Back, PlayerState_hook<Back> }, { Run, PlayerState_hook<Run> }, { Turn, PlayerState_hook<Turn> },
+		{ Turn180, PlayerState_hook<Turn180> }, { Weapon, PlayerState_hook<Weapon> }, { Knife, PlayerState_hook<Knife> } };
+	for (const auto& [state, function] : hooks)
+	{
+		s_playerFuncs[state] = functions[state];
+		injector::WriteMemory(&functions[state], function, true);
+	}
 	ReadCall(picture.get(0).get<uint32_t>(10), DrawPicture_orig);
 	s_effects = *effectSystem.get(0).get<uint8_t**>(2);
 	s_brightnessScale = *scale.get(0).get<uint8_t*>(5);

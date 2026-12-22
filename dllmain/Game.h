@@ -82,6 +82,7 @@ int g_MOUSE_SENS();
 MouseAimingModes GetMouseAimingMode();
 void SetMouseAimingMode(MouseAimingModes newMode);
 uint64_t Key_btn_on();
+void SetKey_btn_on(uint64_t buttons);
 uint64_t Key_btn_trg();
 JOY* JoyPtr();
 
