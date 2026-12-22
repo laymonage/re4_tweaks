@@ -52,3 +52,17 @@ Open:
 - Motion blur is applied in `GXCopyDisp`, outside the replayed part.
 
 Test launch: `bio4.exe -load 1 -room r101`. `-room r101` alone starts a new game, with the intro and the manual.
+
+## Running on D3D9Ex (2026-12-22)
+
+Village, HD Project, both eyes drawn every frame.
+
+| Device and size | Free address space | Speed |
+|---|---|---|
+| D3D9, 1600x900 | 1.8 GB | 60 fps |
+| D3D9Ex, 2560x1440 | 2.4 GB | 60 fps |
+| D3D9Ex, 3920x3920 (Steam Frame) | 2.2 GB | 56-57 fps, GPU about 72% busy, including the test's image readbacks |
+
+`FixDisplayMode` replaces any resolution the monitor doesn't support, so the headset's size has to come from `RenderWidth`/`RenderHeight` in `[VR]`, not from the game's `config.ini`.
+
+The bridge test passed on the Steam Frame: 1800 frames in 15 s, eye separation 64.8 mm, field of view about 110 x 110 degrees per eye.
