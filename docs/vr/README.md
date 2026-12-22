@@ -92,7 +92,7 @@ How a frame reaches the headset:
 
 Tested with the simulated headset (`VRReplayTest = 4`) at 3920x3920 in r101: gameplay, HUD, radio call, options menu. 55.9-57.5 fps with the options menu open over the world, including image readbacks. Then tested on the Steam Frame: depth, scale and head tracking are right in most rooms.
 
-Known gaps: motion blur is not handled; screen effects that sample the frame using the camera's projection may be misaligned; world scale is 1000 units per metre, which looked right in the headset.
+Known gaps: motion blur is not handled; world scale is 1000 units per metre, which looked right in the headset.
 
 Speed on an RTX 4070 Ti SUPER in r101, in the headset: 46-50 images per second with 8x antialiasing, 60 with 4x.
 
@@ -113,12 +113,26 @@ OpenXR must not be started while the graphics device is being created: loading t
 
 ### First person
 
-Used while `CameraControl::r0_34` is 0xA, the game's follow camera. Scripted cameras, scopes and events keep their own view.
+Used while the player is in control, and for the animations that keep the game's camera near the character. Scopes, binoculars, mounted guns, ladders and scripted cameras go to the virtual screen, like cutscenes (`IsFirstPerson`). Cuts between the two fade in from black.
 
-- Forward is the character's `ang_A0.y`. The right stick adds to it, which works in every movement state (`MouseTurning` does the same). It is left alone while a weapon is raised, when the stick can be aiming.
+- `s_roomYaw` is the direction in the game's world that the player's room faces. The right stick turns it around the player's eyes. The body's direction never turns the view.
+- Movement: the entries for standing, walking, running, turning, aiming and the knife in the player's state table (0xC1BCD0) are wrapped. The body eases towards the head's direction, the game is told to walk forward or back, and the resulting step is pointed where the stick points relative to the head. The game's collision checks run afterwards.
+- Really walking more than 25 cm away from the character moves the character along.
+- The quick turn is instant.
+- While aiming, head turns also turn the gun, and the stick turns the view once the gun is about 35 degrees to the side.
+- After the virtual screen or a jump of more than 1.5 m, the view faces the way the character does.
 - While walking and aiming the eyes are 1.65 m above the feet, not at the animated head, so there is no head bob. In other states the view eases to the head bone (part 4).
 - The head bone and everything below it are shrunk into the chest (part 2) while `Trans` prepares the models. Including the neck tears the collar.
-- Recentring is an offset in `VRCamera`; the headset session's own space doesn't change.
+- Holding the right stick down recentres in `VRCamera`. Recentring with the headset's own button moves the session's space, and `VRCamera` follows it.
 - `GLOBAL_WK::deltaTime_70` is in 1/30 s.
+- With mouse and keyboard, the left stick fields of `JOY` hold the mouse's movement.
+- `pCard` (0x1222304) exists while the load or save screen is open. That screen draws itself outside the normal 2D pass, so it needs the virtual screen.
 
-Item pickups were confirmed comfortable in the headset. First person has only been checked with the simulated headset (r111, r206), and only with Leon.
+### Screen effects
+
+- `GX_VIConfigure_Impl` (0x976960) resets the scale of the game's 448 lines in every frame, while the game thread places its filters with it. That stretched the filters and showed characters several times over in cutscenes. `StereoReplay` puts the scale back right after the call.
+- Heat haze and splashes show a copy of the screen, projected with `C_MTXLightPerspective` (0x973530) for a picture with 336 lines. It is corrected for 448 lines and for each eye's projection. The orthographic variants still assume 336 lines.
+
+Checked with the simulated headset: walking and running in all directions (the steps match the stick to within a few degrees and the body follows the head to within 2), quick turn, the r206 cutscene, pause menu, load screen and back, scope camera and back. Not checked there: the fade, recentring with the headset's button, really walking around, ladders, and whether splashes still show their outline. Only Leon has been tried.
+
+Item pickups were confirmed comfortable in the headset.
