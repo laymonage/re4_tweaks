@@ -29,13 +29,15 @@ namespace
 	bool s_cameraMoved = false;
 	bool s_paused = false; // paused in the world, which stays visible behind the options menu
 
+	void** s_loadScreen; // cCard*, only exists while the load or save screen is open
+
 	bool UseVirtualScreen()
 	{
 		GLOBAL_WK* pG = GlobalPtr();
 		const auto routine = (GLOBAL_WK::Routine0)pG->Rno0_20;
 		const bool inWorld = routine == GLOBAL_WK::Routine0::MainLoop || (s_paused && routine == GLOBAL_WK::Routine0::Option);
 		return !inWorld || !PlayerPtr() ||
-			SubScreenWk->open_flag_2C != 0 ||
+			SubScreenWk->open_flag_2C != 0 || *s_loadScreen ||
 			FlagIsSet(pG->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_MOVIE_ON)) ||
 			FlagIsSet(pG->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_MOVIE2_ON)) ||
 			EvtMgr->IsAliveEvt(EvtMgr->NowExeEvtName_1C, 0, AliveEvtType::AliveEvtTypeNormal);
@@ -491,7 +493,10 @@ namespace
 		s_pickup = nullptr;
 		UpdateTurning();
 		TaskScheduler_orig();
-		if (!s_cameraMoved && s_changed && s_viewObject)
+		static bool pausedInWorld = false; // stays set while a screen without the world is open in the pause menu
+		if (s_cameraMoved || s_changed)
+			pausedInWorld = s_changed;
+		if (!s_cameraMoved && pausedInWorld && s_viewObject)
 		{
 			RestoreCamera();
 			s_paused = true;
@@ -521,15 +526,18 @@ bool re4t::vr::InitCamera()
 	auto picture = hook::pattern("53 53 E8 ? ? ? ? 83 C4 10 E8 ? ? ? ? B9 ? ? ? ? E8 ? ? ? ? 5B 8B E5 5D C3");
 	auto scale = hook::pattern("8A 56 40 88 15 ? ? ? ? 8A 46 41 5E A2");
 	auto effects = hook::pattern("F7 40 58 00 00 00 04 8B 88 ? ? ? ? 89 4D FC 75 0A E8");
+	auto loadScreen = hook::pattern("A1 ? ? ? ? 8B F0 85 C0 74 14 8D 88");
 	auto effectSystem = hook::pattern("8B 3D ? ? ? ? 89 7D D4 85 FF 75 11");
 	if (start.size() != 1 || end.size() != 1 || tasks.size() != 1 || trans.size() != 1 || render.size() != 1 ||
-		pickup.size() != 1 || picture.size() != 1 || scale.size() != 1 || effects.size() != 1 || effectSystem.size() != 1)
+		pickup.size() != 1 || picture.size() != 1 || scale.size() != 1 || effects.size() != 1 || effectSystem.size() != 1 ||
+		loadScreen.size() != 1)
 	{
-		spd::log()->error("[VR] camera code not found ({} {} {} {} {} {} {} {} {} {}), VR stays off", start.size(), end.size(), tasks.size(),
+		spd::log()->error("[VR] camera code not found ({} {} {} {} {} {} {} {} {} {} {}), VR stays off", start.size(), end.size(), tasks.size(),
 			trans.size(), render.size(), pickup.size(), picture.size(), scale.size(),
-			effects.size(), effectSystem.size());
+			effects.size(), effectSystem.size(), loadScreen.size());
 		return false;
 	}
+	s_loadScreen = *loadScreen.get(0).get<void**>(1);
 	ReadCall(picture.get(0).get<uint32_t>(10), DrawPicture_orig);
 	s_effects = *effectSystem.get(0).get<uint8_t**>(2);
 	s_brightnessScale = *scale.get(0).get<uint8_t*>(5);
