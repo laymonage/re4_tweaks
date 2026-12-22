@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -10,6 +11,8 @@
 #include "../Settings.h"
 #include "../Patches.h"
 #include "StereoReplay.h"
+#include "VRCamera.h"
+#include "XRSession.h"
 
 // The game thread records GX calls into a queue; GX_RenderThread swaps the two queues and plays the finished one.
 // We hook the last call made before that playback loop. Whatever part of the queue we play ourselves is skipped by the
@@ -83,6 +86,10 @@ namespace
 	void* s_copyDisp;
 	void* s_oneShot[6]; // image pack loads and texture creation
 	void* s_setProjection;
+	void* s_postProcess;
+	float* s_pViewportScale[2]; // GX screen lines to pixels: the setting, and the value in use
+	uint32_t* s_pBackBufferHeight;
+	uint32_t* s_pBackBufferWidth;
 	CopyTexState* s_pCopyTex;
 	float* s_pClearZ;
 	D3DCOLOR* s_pClearColor;
@@ -286,6 +293,68 @@ namespace
 		s_device->SetRenderState(D3DRS_SCISSORTESTENABLE, scissor);
 	}
 
+	// How one eye sees the frame
+	struct EyeView
+	{
+		float x = 0, y = 0;             // projection scale
+		float shiftX = 0, shiftY = 0;   // projection centre
+		float eyeX = 0;                 // game units
+		float panelWidth, panelHeight;  // where 2D elements go: half size of a panel at a distance of 1
+	};
+	constexpr float PanelDistance = 2000.0f, PanelHalfWidth = 0.75f, VisibleLines = 336.0f;
+
+	EyeView MakeEyeView(const re4t::vr::View& view, int eye, float panelAspect)
+	{
+		const XrFovf& f = view.fov[eye];
+		const float l = std::tan(f.angleLeft), r = std::tan(f.angleRight), u = std::tan(f.angleUp), d = std::tan(f.angleDown);
+		return { 2 / (r - l), 2 / (u - d), (r + l) / (r - l), (u + d) / (u - d), view.eyeX[eye] * re4t::vr::UnitsPerMetre, PanelHalfWidth, PanelHalfWidth / panelAspect };
+	}
+
+	// Hides whatever the game draws outside the visible part of its screen, such as the letterbox bars
+	void ClipToPanel(bool enable, float scaleX, float moveX, float scaleY, float moveY)
+	{
+		s_device->SetRenderState(D3DRS_CLIPPLANEENABLE, enable ? 0xF : 0);
+		if (!enable)
+			return;
+		scaleY *= VisibleLines / 448.0f;
+		const float planes[4][4] = { { 1, 0, 0, scaleX - moveX }, { -1, 0, 0, scaleX + moveX }, { 0, 1, 0, scaleY - moveY }, { 0, -1, 0, scaleY + moveY } };
+		for (int i = 0; i < 4; i++)
+			s_device->SetClipPlane(i, planes[i]);
+	}
+
+	// Fades and full-screen filters are drawn with a depth range of 10000 or more, 2D elements with 100
+	bool IsFullScreen(const ProjectionCommand* cmd)
+	{
+		return cmd->type != 0 && cmd->mtx[2][2] > 0 && cmd->mtx[2][2] < 0.00011f;
+	}
+
+	void SetEyeProjection(ProjectionCommand* cmd, const EyeView& e, bool isPanel)
+	{
+		auto& m = cmd->mtx;
+		const bool isMainCamera = re4t::vr::FindView(m) != nullptr;
+		if (isMainCamera)
+			m[3][0] = 0;
+		if (isMainCamera && !isPanel) // the HUD uses the main camera too
+		{
+			const float world[2][4] = { { e.x, 0, e.shiftX, -e.x * e.eyeX }, { 0, e.y, e.shiftY, 0 } };
+			memcpy(m, world, sizeof(world));
+		}
+		else if (isPanel && IsFullScreen(cmd))
+			ClipToPanel(false, 0, 0, 0, 0);
+		else if (isPanel)
+		{
+			// Scale and move the finished picture to where a panel in front of the player would be
+			const float scaleX = e.x * e.panelWidth, moveX = -e.shiftX - e.x * e.eyeX / PanelDistance;
+			const float scaleY = e.y * e.panelHeight, moveY = -e.shiftY;
+			for (int c = 0; c < 4; c++)
+			{
+				m[0][c] = scaleX * m[0][c] + moveX * m[3][c];
+				m[1][c] = scaleY * m[1][c] + moveY * m[3][c];
+			}
+			ClipToPanel(true, scaleX, moveX, scaleY, moveY);
+		}
+	}
+
 	// Moves the eye sideways by eyeX game units: P' = P * T(-eyeX, 0, 0)
 	void PlayCommand(Command* cmd, float eyeX)
 	{
@@ -301,8 +370,9 @@ namespace
 		proj->mtx[0][3] = saved;
 	}
 
-	void PlayPass(Queue* q, uint32_t end, int eye, float eyeX)
+	void PlayPass(Queue* q, uint32_t end, int eye, float eyeX, const EyeView* view = nullptr)
 	{
+		bool isPanel = false; // everything after post processing is 2D
 		const bool first = eye == 0;
 		SwitchEye(eye);
 		auto& dests = s_history[eye].dests;
@@ -324,7 +394,18 @@ namespace
 
 			if (cmd->func && (first || !IsOneShot((void*)cmd->func)))
 			{
-				PlayCommand(cmd, eyeX);
+				isPanel |= (void*)cmd->func == s_postProcess;
+				if (view && (void*)cmd->func == s_setProjection)
+				{
+					auto proj = (ProjectionCommand*)cmd;
+					float saved[4][4];
+					memcpy(saved, proj->mtx, sizeof(saved));
+					SetEyeProjection(proj, *view, isPanel);
+					cmd->func(cmd);
+					memcpy(proj->mtx, saved, sizeof(saved));
+				}
+				else
+					PlayCommand(cmd, eyeX);
 				if ((void*)cmd->func == s_copyTexCmd)
 				{
 					auto copy = (CopyTexCommand*)cmd;
@@ -396,6 +477,71 @@ namespace
 		s_stats = Stats();
 	}
 
+	// The game scales its 448-line screen by width only and letterboxes the rest. In stereo it has to fill the image.
+	void SetViewportScale(bool fill, float& panelAspect)
+	{
+		static float normal = 0, ours = 0;
+		if (*s_pViewportScale[0] != ours)
+			normal = *s_pViewportScale[0]; // the game has set it
+		const float full = *s_pBackBufferHeight / 448.0f;
+		ours = fill ? full : normal;
+		*s_pViewportScale[0] = *s_pViewportScale[1] = ours;
+		panelAspect = *s_pBackBufferWidth / (448.0f * normal);
+	}
+
+	void DrawForHeadset(Queue* q, uint32_t end, const re4t::vr::View* view)
+	{
+		float aspect;
+		SetViewportScale(view != nullptr, aspect);
+
+		IDirect3DSurface9* rt = nullptr;
+		IDirect3DSurface9* depth = nullptr;
+		D3DVIEWPORT9 viewport;
+		s_device->GetRenderTarget(0, &rt);
+		s_device->GetDepthStencilSurface(&depth);
+		s_device->GetViewport(&viewport);
+
+		if (view)
+		{
+			static uint32_t frame = 0;
+			const bool save = s_mode == re4t::vr::ReplayTest::Simulated && ++frame % 120 == 0;
+			const re4t::vr::View current = *view;
+			const D3DCOLOR clearColor = *s_pClearColor;
+			const float clearZ = *s_pClearZ;
+			CopyTexState copyTexEnd;
+			bool saved = false;
+			for (int eye = 0; eye < 2; eye++)
+			{
+				if (eye)
+				{
+					ClearForReplay(rt, depth, clearColor, clearZ);
+					s_device->SetViewport(&viewport);
+				}
+				const EyeView eyeView = MakeEyeView(current, eye, aspect);
+				PlayPass(q, end, eye, 0, &eyeView);
+				ClipToPanel(false, 0, 0, 0, 0);
+				if (!eye)
+					copyTexEnd = *s_pCopyTex;
+				re4t::vr::SubmitEye(eye, rt, current);
+				if (save && (!eye || saved))
+					saved = Capture(eye);
+			}
+			*s_pCopyTex = copyTexEnd;
+			if (saved)
+				CompareImages(frame, "eyes");
+		}
+		else
+		{
+			PlayPass(q, end, 0, 0);
+			static uint32_t frame = 0;
+			if (s_mode == re4t::vr::ReplayTest::Simulated && ++frame % 120 == 0 && Capture(0) && Capture(1))
+				CompareImages(frame, "screen");
+			re4t::vr::SubmitScreen(rt, VisibleLines / 448.0f * *s_pBackBufferWidth / (aspect * *s_pBackBufferHeight));
+		}
+		if (rt) rt->Release();
+		if (depth) depth->Release();
+	}
+
 	void __cdecl FrameBegin_hook()
 	{
 		FrameBegin_orig();
@@ -406,6 +552,7 @@ namespace
 
 		// Find where the frame ends
 		uint32_t end = 0, count = 0;
+		const re4t::vr::View* view = nullptr;
 		bool found = false;
 		while (end < q->writePos)
 		{
@@ -415,7 +562,10 @@ namespace
 				spd::log()->error("[VR] malformed command at {:#x}, leaving this frame alone", end);
 				return;
 			}
-			s_stats.histogram[(void*)cmd->func]++;
+			if (s_mode != re4t::vr::ReplayTest::Off)
+				s_stats.histogram[(void*)cmd->func]++;
+			if (!view && (void*)cmd->func == s_setProjection)
+				view = re4t::vr::FindView(((ProjectionCommand*)cmd)->mtx);
 			if ((void*)cmd->func == s_setProjection && s_stats.projections.size() < 24)
 			{
 				auto p = (ProjectionCommand*)cmd;
@@ -442,7 +592,10 @@ namespace
 		s_stats.maxCommands = std::max(s_stats.maxCommands, count);
 		s_stats.maxBytes = std::max(s_stats.maxBytes, q->writePos);
 
-		if (s_mode >= re4t::vr::ReplayTest::ZeroChange && found && end)
+		const bool isTest = s_mode == re4t::vr::ReplayTest::ZeroChange || s_mode == re4t::vr::ReplayTest::EyeOffset;
+		if (!isTest && found && end && re4t::vr::IsSessionRunning())
+			DrawForHeadset(q, end, view);
+		else if (isTest && found && end)
 		{
 			static uint32_t frame = 0;
 			frame++;
@@ -489,13 +642,16 @@ namespace
 			// q->readPos now points at GXCopyDisp; the game carries on from there
 		}
 
-		LogStats();
+		if (s_mode != re4t::vr::ReplayTest::Off)
+			LogStats();
 	}
 }
 
 void re4t::vr::OnDeviceCreated(IDirect3DDevice9* device)
 {
 	s_device = device;
+	if (re4t::cfg->bVREnabled && s_postProcess && (s_mode == ReplayTest::Off || s_mode == ReplayTest::Simulated))
+		StartSession(device, s_mode == ReplayTest::Simulated);
 }
 
 void re4t::vr::OnDeviceReset()
@@ -507,7 +663,7 @@ void re4t::vr::OnDeviceReset()
 void re4t::vr::InitStereoReplay()
 {
 	s_mode = (ReplayTest)re4t::cfg->iVRReplayTest;
-	if (s_mode == ReplayTest::Off)
+	if (s_mode == ReplayTest::Off && !re4t::cfg->bVREnabled)
 		return;
 
 	auto begin = hook::pattern("E8 ? ? ? ? 8B 35 ? ? ? ? 8B 8E 00 00 30 00 8B 3D ? ? ? ? 3B 0D");
@@ -540,6 +696,31 @@ void re4t::vr::InitStereoReplay()
 	s_copyTexCmd = *copyCmd.get(0).get<void*>(8);
 	s_pClearZ = *clear.get(0).get<float*>(2);
 	s_pClearColor = *clear.get(0).get<D3DCOLOR*>(10);
+
+	if (re4t::cfg->bVREnabled)
+	{
+		// Render(): GXDoPostProcess(); ExecOt(0x13);
+		auto post = hook::pattern("E8 ? ? ? ? 6A 13 E8 ? ? ? ? A1");
+		auto scale = hook::pattern("74 2B D9 1D ? ? ? ? D9 45 0C D9 15 ? ? ? ? D9 45 F8 D9 1D ? ? ? ? D9 1D");
+		auto size = hook::pattern("55 8B EC A1 ? ? ? ? DB 05 ? ? ? ? 83 EC 08 85 C0 79 06 D8 05 ? ? ? ? 0F B7 4D 08");
+		if (post.size() != 1 || scale.size() != 1 || size.size() != 1 || !InitCamera())
+		{
+			spd::log()->error("[VR] unsupported game version ({} {} {}), VR stays off", post.size(), scale.size(), size.size());
+			return;
+		}
+		// Its recorder stores the command with: mov dword ptr [ecx+eax], imm32
+		const uint8_t* p = post.get(0).get<uint8_t>(0);
+		p += 5 + *(const int32_t*)(p + 1);
+		while (*p == 0xE9)
+			p += 5 + *(const int32_t*)(p + 1);
+		for (int i = 0; i < 0x60 && !s_postProcess; i++)
+			if (p[i] == 0xC7 && p[i + 1] == 0x04)
+				s_postProcess = *(void**)(p + i + 3);
+		s_pViewportScale[0] = *scale.get(0).get<float*>(13);
+		s_pViewportScale[1] = *scale.get(0).get<float*>(28);
+		s_pBackBufferWidth = *size.get(0).get<uint32_t*>(4);
+		s_pBackBufferHeight = *size.get(0).get<uint32_t*>(0x35);
+	}
 
 	ReadCall(begin.get(0).get<uint32_t>(0), FrameBegin_orig);
 	InjectHook(begin.get(0).get<uint32_t>(0), FrameBegin_hook);

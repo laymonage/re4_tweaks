@@ -1,15 +1,17 @@
 #pragma once
 #include <d3d9.h>
 
-// M0 instrumentation for the VR port: measures the game's GX command queue and tests replaying it.
+// Draws every frame once per eye by replaying the game's recorded GX commands.
+// The test modes measure the queue and check that replaying it is safe.
 namespace re4t::vr
 {
 	enum class ReplayTest : int
 	{
-		Off = 0,        // nothing is hooked
+		Off = 0,
 		Probe = 1,      // log queue statistics, play normally
 		ZeroChange = 2, // play every frame twice with identical matrices and compare the images
 		EyeOffset = 3,  // play every frame twice from two eye positions, save both images
+		Simulated = 4,  // full stereo path with a fake headset, save both images
 	};
 
 #ifdef RE4T_VR

@@ -332,7 +332,7 @@ void ReadSettingsIni(std::wstring ini_path, setType type)
 		re4t::cfg->bNeverHideCursor = ini.getBool("DEBUG", "NeverHideCursor", re4t::cfg->bNeverHideCursor);
 		re4t::cfg->bUseDynamicFrametime = ini.getBool("DEBUG", "UseDynamicFrametime", re4t::cfg->bUseDynamicFrametime);
 		re4t::cfg->bDisableFramelimiting = ini.getBool("DEBUG", "DisableFramelimiting", re4t::cfg->bDisableFramelimiting);
-		re4t::cfg->iVRReplayTest = std::clamp(ini.getInt("DEBUG", "VRReplayTest", re4t::cfg->iVRReplayTest), 0, 3);
+		re4t::cfg->iVRReplayTest = std::clamp(ini.getInt("DEBUG", "VRReplayTest", re4t::cfg->iVRReplayTest), 0, 4);
 
 		if (ini.getBool("DEBUG", "TweaksDevMode", TweaksDevMode))
 			TweaksDevMode = true; // let the INI enable it if it's disabled, but not disable it
