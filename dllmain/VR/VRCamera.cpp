@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <vector>
 #include "../dllmain.h"
 #include "../Game.h"
 #include "../Settings.h"
@@ -39,27 +40,200 @@ namespace
 			EvtMgr->IsAliveEvt(EvtMgr->NowExeEvtName_1C, 0, AliveEvtType::AliveEvtTypeNormal);
 	}
 
-	// While an item pickup message is shown, the game stops drawing the world and shows a still picture of it instead. That
-	// picture has to stay with the head pose it was taken from, or it would follow the player's head around.
-	bool IsWorldStill()
+	// Item pickups hide the whole world and show a picture of it behind the item instead. One flat picture can't work for
+	// two eyes and a moving head, so the world stays visible: it is drawn with the display flags from before the pickup, and
+	// the picture only clears the depth, which keeps the item in front. The game's logic still sees its own flags.
+	constexpr uint32_t DisplayBit(Flags_DISP flag) { return 0x80000000u >> uint32_t(flag); }
+	constexpr uint32_t WorldHidden = DisplayBit(Flags_DISP::DPF_EM) | DisplayBit(Flags_DISP::DPF_OBJ) | DisplayBit(Flags_DISP::DPF_SCR);
+
+	void(__cdecl* ModelTrans_orig)(cModel* model);
+	void(__cdecl* Trans_orig)();
+	void(__cdecl* Render_orig)();
+	void(__cdecl* DrawPicture_orig)();
+	void(__cdecl* GXSetColorUpdate)(uint8_t enable);
+	cModel* s_pickup = nullptr; // the item being shown this frame
+	uint32_t s_worldDisplay = 0; // Flags_DISP from before the world was hidden
+	bool s_keepWorld = false;
+
+	// Shows the world while in scope
+	class ShowWorld
 	{
-		return FlagIsSet(GlobalPtr()->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_SUSPEND));
+		uint32_t display = 0;
+		bool suspended = false;
+
+	public:
+		ShowWorld()
+		{
+			if (!s_keepWorld)
+				return;
+			GLOBAL_WK* pG = GlobalPtr();
+			display = pG->Flags_DISP_0_58[0];
+			suspended = FlagIsSet(pG->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_SUSPEND));
+			// The player and partner are hidden a moment earlier, so that is part of the remembered flags
+			const uint32_t people = DisplayBit(Flags_DISP::DPF_PL) | DisplayBit(Flags_DISP::DPF_SUBCHAR);
+			pG->Flags_DISP_0_58[0] = display & s_worldDisplay & ~people;
+			FlagSet(pG->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_SUSPEND), false); // skips drawing too
+		}
+
+		~ShowWorld()
+		{
+			if (!s_keepWorld)
+				return;
+			GlobalPtr()->Flags_DISP_0_58[0] = display;
+			FlagSet(GlobalPtr()->flags_STATUS_0_501C, uint32_t(Flags_STATUS::STA_SUSPEND), suspended);
+		}
+	};
+
+	// Pickups also replace the room's light settings with their own, and add lights for the item
+	uint8_t* s_brightnessScale; // [2]
+	struct LightState
+	{
+		struct Light
+		{
+			bool alive;
+			uint8_t mask;
+			GXColor color;
+		};
+		std::vector<Light> lights;
+		uint32_t kinds[8];
+		cLightEnv environment;
+		cLightTune tune;
+		uint8_t scale[2];
+
+		void Read()
+		{
+			lights.resize(LightMgr->m_nArray_8);
+			for (uint32_t i = 0; i < lights.size(); i++)
+			{
+				const cLight& light = *LightMgr->get(i);
+				lights[i] = { (light.be_flag_4 & 0x201) == 1, light.EnableMask_F, light.DispCol_13C };
+			}
+			memcpy(kinds, LightMgr->LightEnableFlag_128, sizeof(kinds));
+			memcpy(&environment, &LightMgr->LightEnv_20, sizeof(environment));
+			memcpy(&tune, &LightMgr->m_Tune_180, sizeof(tune));
+			memcpy(scale, s_brightnessScale, sizeof(scale));
+		}
+
+		void Write() const // lights that didn't exist yet are turned off
+		{
+			for (uint32_t i = 0; i < lights.size() && i < LightMgr->m_nArray_8; i++)
+			{
+				cLight& light = *LightMgr->get(i);
+				if ((light.be_flag_4 & 0x201) != 1)
+					continue;
+				light.EnableMask_F = lights[i].alive ? lights[i].mask : 0;
+				if (lights[i].alive)
+					light.DispCol_13C = lights[i].color;
+			}
+			memcpy(LightMgr->LightEnableFlag_128, kinds, sizeof(kinds));
+			memcpy(&LightMgr->LightEnv_20, &environment, sizeof(environment));
+			memcpy(&LightMgr->m_Tune_180, &tune, sizeof(tune));
+			memcpy(s_brightnessScale, scale, sizeof(scale));
+		}
+	};
+	LightState s_worldLights, s_itemLights;
+	bool s_usingWorldLights = false;
+
+	void UseWorldLights(bool use)
+	{
+		if (use == s_usingWorldLights)
+			return;
+		s_usingWorldLights = use;
+		if (use)
+		{
+			s_itemLights.Read();
+			s_worldLights.Write();
+		}
+		else
+			s_itemLights.Write();
 	}
 
-	bool GetView(View& view)
+	void UpdateKeepWorld()
 	{
-		static View last;
-		static bool hasLast = false;
-		if (UseVirtualScreen())
-			return hasLast = false;
-		if (hasLast && IsWorldStill())
+		uint32_t& display = GlobalPtr()->Flags_DISP_0_58[0];
+		const bool hidden = (display & WorldHidden) == WorldHidden;
+		if (!hidden)
 		{
-			view = last;
-			return true;
+			s_worldDisplay = display;
+			s_worldLights.Read();
 		}
-		hasLast = LocateView(view);
-		last = view;
-		return hasLast;
+		s_keepWorld = hidden && s_pickup && s_changed;
+		// Also read by the render thread at any time, so it can't be switched back and forth
+		if (s_keepWorld)
+			display &= s_worldDisplay | ~DisplayBit(Flags_DISP::DPF_FILTER);
+	}
+
+	void __cdecl ModelTrans_pickup_hook(cModel* model)
+	{
+		s_pickup = model;
+		ModelTrans_orig(model);
+	}
+
+	// During pickups the game only draws the effects that belong to the item, so the others need a second pass
+	BOOL(__cdecl* EspTrans_orig)();
+	uint8_t** s_effects; // cEspSystem*
+
+	BOOL __cdecl EspTrans_hook()
+	{
+		const BOOL result = EspTrans_orig();
+		uint32_t* status = GlobalPtr()->flags_STATUS_0_501C;
+		if (!s_keepWorld || !*s_effects || !FlagIsSet(status, uint32_t(Flags_STATUS::STA_ITEM_GET)))
+			return result;
+
+		constexpr uint32_t EffectSize = 0x168;
+		constexpr uint8_t Active = 1; // cEsp::m_Be_flg_14
+		constexpr uint16_t FollowsItem = 0x8000; // cEsp::m_Eff_core_4.Core_flg_0
+		uint8_t* effects = *(uint8_t**)(*s_effects + 0xC5E0);
+		const uint32_t count = *(uint32_t*)(*s_effects + 0xC5E8);
+		static std::vector<uint8_t*> hidden;
+		hidden.clear();
+		for (uint8_t* effect = effects; effect != effects + count * EffectSize; effect += EffectSize)
+			if ((effect[0x14] & Active) && (*(uint16_t*)(effect + 4) & FollowsItem))
+			{
+				effect[0x14] &= ~Active;
+				hidden.push_back(effect);
+			}
+		FlagSet(status, uint32_t(Flags_STATUS::STA_ITEM_GET), false);
+		EspTrans_orig();
+		FlagSet(status, uint32_t(Flags_STATUS::STA_ITEM_GET), true);
+		for (uint8_t* effect : hidden)
+			effect[0x14] |= Active;
+		return result;
+	}
+
+	void __cdecl Trans_hook()
+	{
+		if (!s_keepWorld)
+			return Trans_orig();
+		ShowWorld show;
+		// Already drawn in front, not a second time with the world
+		const uint32_t visible = s_pickup->be_flag_4 & 2;
+		s_pickup->be_flag_4 &= ~2;
+		UseWorldLights(true);
+		Trans_orig();
+		UseWorldLights(false);
+		s_pickup->be_flag_4 |= visible;
+	}
+
+	void __cdecl Render_hook()
+	{
+		ShowWorld show;
+		if (s_keepWorld)
+			UseWorldLights(true);
+		Render_orig();
+		UseWorldLights(false);
+	}
+
+	void __cdecl PictureColorUpdate_hook(uint8_t enable)
+	{
+		GXSetColorUpdate(s_keepWorld ? 0 : enable);
+	}
+
+	void __cdecl DrawPicture_hook()
+	{
+		UseWorldLights(false); // everything after this is the item
+		DrawPicture_orig();
+		GXSetColorUpdate(1);
 	}
 
 	void ApplyHead(CAMERA& cam, const View& view)
@@ -138,7 +312,7 @@ namespace
 		s_viewObject = self;
 		s_cameraMoved = true;
 		View view;
-		if (IsSessionRunning() && GetView(view))
+		if (IsSessionRunning() && !UseVirtualScreen() && LocateView(view))
 		{
 			CAMERA& cam = GlobalPtr()->Camera_74;
 			memcpy(&s_original, &cam, sizeof(cam));
@@ -161,6 +335,7 @@ namespace
 	void __cdecl TaskScheduler_hook()
 	{
 		s_cameraMoved = false;
+		s_pickup = nullptr;
 		TaskScheduler_orig();
 		if (!s_cameraMoved && s_changed && s_viewObject)
 		{
@@ -170,6 +345,7 @@ namespace
 			s_paused = false;
 			s_cameraMoved = false;
 		}
+		UpdateKeepWorld();
 	}
 }
 
@@ -185,11 +361,42 @@ bool re4t::vr::InitCamera()
 	auto start = hook::pattern("53 8B 1D ? ? ? ? 56 57 B9 ? ? ? ? E8 ? ? ? ? A1 ? ? ? ? F7 80");
 	auto end = hook::pattern("83 C4 18 5F 5E B9 ? ? ? ? 5B E9");
 	auto tasks = hook::pattern("81 60 54 FF FB FF FF E8 ? ? ? ? 68 ? ? ? ? 6A 05 E8");
-	if (start.size() != 1 || end.size() != 1 || tasks.size() != 1)
+	auto trans = hook::pattern("85 72 54 75 05 E8 ? ? ? ? 8D 85");
+	auto render = hook::pattern("83 C0 60 6A 10 50 E8 ? ? ? ? E8 ? ? ? ? 6A 05 68 ? ? ? ? E8 ? ? ? ? E8 ? ? ? ? E8");
+	auto pickup = hook::pattern("8B 41 48 50 E8 ? ? ? ? 59 C3");
+	auto picture = hook::pattern("53 53 E8 ? ? ? ? 83 C4 10 E8 ? ? ? ? B9 ? ? ? ? E8 ? ? ? ? 5B 8B E5 5D C3");
+	auto scale = hook::pattern("8A 56 40 88 15 ? ? ? ? 8A 46 41 5E A2");
+	auto effects = hook::pattern("F7 40 58 00 00 00 04 8B 88 ? ? ? ? 89 4D FC 75 0A E8");
+	auto effectSystem = hook::pattern("8B 3D ? ? ? ? 89 7D D4 85 FF 75 11");
+	if (start.size() != 1 || end.size() != 1 || tasks.size() != 1 || trans.size() != 1 || render.size() != 1 ||
+		pickup.size() != 1 || picture.size() != 1 || scale.size() != 1 || effects.size() != 1 || effectSystem.size() != 1)
 	{
-		spd::log()->error("[VR] camera code not found ({} {} {}), VR stays off", start.size(), end.size(), tasks.size());
+		spd::log()->error("[VR] camera code not found ({} {} {} {} {} {} {} {} {} {}), VR stays off", start.size(), end.size(), tasks.size(),
+			trans.size(), render.size(), pickup.size(), picture.size(), scale.size(),
+			effects.size(), effectSystem.size());
 		return false;
 	}
+	ReadCall(picture.get(0).get<uint32_t>(10), DrawPicture_orig);
+	s_effects = *effectSystem.get(0).get<uint8_t**>(2);
+	s_brightnessScale = *scale.get(0).get<uint8_t*>(5);
+	uint8_t* colorCall = (uint8_t*)DrawPicture_orig + 0x24; // GXSetColorUpdate(1)
+	if (colorCall[-2] != 0x6A || colorCall[-1] != 1 || colorCall[0] != 0xE8)
+	{
+		spd::log()->error("[VR] pickup picture code not found, VR stays off");
+		return false;
+	}
+	ReadCall(colorCall, GXSetColorUpdate);
+	InjectHook(colorCall, PictureColorUpdate_hook, HookType::Call);
+	InjectHook(picture.get(0).get<uint32_t>(10), DrawPicture_hook, HookType::Call);
+	ReadCall(pickup.get(0).get<uint32_t>(4), ModelTrans_orig);
+	InjectHook(pickup.get(0).get<uint32_t>(4), ModelTrans_pickup_hook, HookType::Call);
+	ReadCall(effects.get(0).get<uint32_t>(18), EspTrans_orig);
+	InjectHook(effects.get(0).get<uint32_t>(18), EspTrans_hook, HookType::Call);
+	ReadCall(trans.get(0).get<uint32_t>(5), Trans_orig);
+	InjectHook(trans.get(0).get<uint32_t>(5), Trans_hook, HookType::Call);
+	ReadCall(render.get(0).get<uint32_t>(33), Render_orig);
+	InjectHook(render.get(0).get<uint32_t>(33), Render_hook, HookType::Call);
+
 	ReadCall(start.get(0).get<uint32_t>(14), CameraControl_Check_orig);
 	InjectHook(start.get(0).get<uint32_t>(14), CameraControl_Check_hook, HookType::Call);
 	ReadCall(end.get(0).get<uint32_t>(11), VIEW_move_orig);
