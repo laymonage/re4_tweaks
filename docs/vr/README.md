@@ -110,3 +110,15 @@ OpenXR must not be started while the graphics device is being created: loading t
 - `DPF_FILTER` is also read by the render thread, so it is changed once and not switched back and forth.
 
 `STA_SUSPEND` is also set when enemies grab the player, so it must not be used to freeze the view.
+
+### First person
+
+Used while `CameraControl::r0_34` is 0xA, the game's follow camera. Scripted cameras, scopes and events keep their own view.
+
+- Forward is the character's `ang_A0.y`. The right stick adds to it, which works in every movement state (`MouseTurning` does the same). It is left alone while a weapon is raised, when the stick can be aiming.
+- While walking and aiming the eyes are 1.65 m above the feet, not at the animated head, so there is no head bob. In other states the view eases to the head bone (part 4).
+- The head bone and everything below it are shrunk into the chest (part 2) while `Trans` prepares the models. Including the neck tears the collar.
+- Recentring is an offset in `VRCamera`; the headset session's own space doesn't change.
+- `GLOBAL_WK::deltaTime_70` is in 1/30 s.
+
+Item pickups were confirmed comfortable in the headset. First person has only been checked with the simulated headset (r111, r206), and only with Leon.
