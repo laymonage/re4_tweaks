@@ -188,6 +188,8 @@ public:
 	int iVRRenderWidth = 0;
 	int iVRRenderHeight = 0;
 	bool bVRFirstPerson = true;
+	bool bVRCinemaPans = true;
+	int iVRCinemaActions = 1;
 	float fVRSnapTurnAngle = 45.0f;
 	float fVRSmoothTurnSpeed = 120.0f;
 

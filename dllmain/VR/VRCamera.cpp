@@ -42,11 +42,12 @@ namespace
 	}
 
 	// cPlayer::r_no_1_FD, while r_no_0_FC is 0
-	enum PlayerState : uint8_t { Idle, Walk, Back, Run, Turn, Turn180, Weapon, Knife = 11, Ladder = 16 };
+	enum PlayerState : uint8_t { Idle, Walk, Back, Run, Turn, Turn180, Weapon, Aux = 10, Knife = 11, Boat = 15, Ladder = 16, Whistle = 20 };
 
-	bool IsAiming(const cPlayer* player)
+	// Standing, moving or aiming, all under the player's control
+	bool IsControlled(const cPlayer* player)
 	{
-		return player->r_no_0_FC == 0 && (player->r_no_1_FD == Weapon || player->r_no_1_FD == Knife);
+		return player->r_no_0_FC == 0 && (player->r_no_1_FD <= Weapon || player->r_no_1_FD == Knife);
 	}
 
 	bool IsScopeCamera()
@@ -55,20 +56,11 @@ namespace
 		return mode == 0xC || mode == 0x10 || mode == 0x12; // binoculars, scope, mounted gun
 	}
 
-	// Whether the view is through the character's eyes. The game's own camera is used for scopes, ladders, and scripted
-	// moments in which the player has no control.
-	bool IsFirstPerson()
+	bool s_extraCamera = false; // the game uses another camera than its usual one
+
+	// Moves with the player, in the game's own view
+	bool IsFollowCamera()
 	{
-		cPlayer* player = PlayerPtr();
-		if (!re4t::cfg->bVRFirstPerson || !player || !GetPart(player, HeadPart) || IsScopeCamera())
-			return false;
-		if (player->r_no_0_FC == 0)
-		{
-			if (player->r_no_1_FD == Ladder)
-				return false;
-			if (player->r_no_1_FD <= Weapon || player->r_no_1_FD == Knife)
-				return true;
-		}
 		switch (CamCtrl->r0_34)
 		{
 		case 0xA: // follows the player
@@ -79,6 +71,35 @@ namespace
 			return true;
 		}
 		return false;
+	}
+
+	// Whether the view is through the character's eyes. The game's own camera is used for scopes, ladders, and scripted
+	// moments in which the player has no control.
+	bool IsFirstPerson()
+	{
+		cPlayer* player = PlayerPtr();
+		if (!re4t::cfg->bVRFirstPerson || !player || !GetPart(player, HeadPart) || IsScopeCamera())
+			return false;
+		if (IsControlled(player))
+		{
+			// Showing something else in the room. Cameras fixed to a place are also used while the player can move.
+			const bool stopped = (GlobalPtr()->flags_STOP_0_170[0] & 0x90000000) != 0; // SPF_KEY, SPF_PL
+			return !re4t::cfg->bVRCinemaPans || !(s_extraCamera || (stopped && !IsFollowCamera()));
+		}
+		const int cinema = re4t::cfg->iVRCinemaActions;
+		if (player->r_no_0_FC != 0)
+			return cinema < 2 || (!s_extraCamera && IsFollowCamera());
+		switch (player->r_no_1_FD)
+		{
+		case Ladder:
+			return cinema < 1;
+		case Boat:
+			return IsFollowCamera();
+		case Aux:
+		case Whistle:
+			return true;
+		}
+		return cinema < 2;
 	}
 
 	bool IsCutscene()
@@ -213,7 +234,7 @@ namespace
 
 		// Following the animated head makes people sick, so while walking and aiming the view is at a fixed place above the
 		// feet. Climbing, falling and being knocked down do move it.
-		const bool steady = player->r_no_0_FC == 0 && (player->r_no_1_FD <= Weapon || player->r_no_1_FD == Knife);
+		const bool steady = IsControlled(player);
 		const Vec fixed(std::sin(s_roomYaw) * EyeForward, EyeHeight, std::cos(s_roomYaw) * EyeForward);
 		const Vec target = steady ? fixed : Vec(head.x - feet.x, head.y - feet.y + HeadToEyes, head.z - feet.z);
 
@@ -713,6 +734,8 @@ namespace
 	{
 		s_viewObject = self;
 		s_cameraMoved = true;
+		const Vec used = GlobalPtr()->Camera_74.CamPoint_A4.Campos_0, usual = CamCtrl->Camera_60.CamPoint_A4.Campos_0;
+		s_extraCamera = std::hypot(used.x - usual.x, used.y - usual.y, used.z - usual.z) > 300; // more than an earthquake
 		if (!IsInWorld() || IsCutscene() || IsGameCamera())
 			s_align = true;
 		View view;

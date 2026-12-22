@@ -327,6 +327,8 @@ void ReadSettingsIni(std::wstring ini_path, setType type)
 		re4t::cfg->iVRRenderWidth = std::clamp(ini.getInt("VR", "RenderWidth", re4t::cfg->iVRRenderWidth), 0, 8192);
 		re4t::cfg->iVRRenderHeight = std::clamp(ini.getInt("VR", "RenderHeight", re4t::cfg->iVRRenderHeight), 0, 8192);
 		re4t::cfg->bVRFirstPerson = ini.getBool("VR", "FirstPerson", re4t::cfg->bVRFirstPerson);
+		re4t::cfg->bVRCinemaPans = ini.getBool("VR", "CinemaPans", re4t::cfg->bVRCinemaPans);
+		re4t::cfg->iVRCinemaActions = std::clamp(ini.getInt("VR", "CinemaActions", re4t::cfg->iVRCinemaActions), 0, 2);
 		re4t::cfg->fVRSnapTurnAngle = std::clamp(ini.getFloat("VR", "SnapTurnAngle", re4t::cfg->fVRSnapTurnAngle), 0.0f, 90.0f);
 		re4t::cfg->fVRSmoothTurnSpeed = std::clamp(ini.getFloat("VR", "SmoothTurnSpeed", re4t::cfg->fVRSmoothTurnSpeed), 10.0f, 360.0f);
 
