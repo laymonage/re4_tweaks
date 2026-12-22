@@ -113,12 +113,14 @@ OpenXR must not be started while the graphics device is being created: loading t
 
 ### First person
 
-Used while the player is in control, and for the animations that keep the game's camera near the character. Scopes, binoculars, mounted guns, ladders and scripted cameras go to the virtual screen, like cutscenes (`IsFirstPerson`). Cuts between the two fade in from black.
+Used while the player is in control, and for the animations that keep the game's camera near the character. Scopes, binoculars, mounted guns and scripted cameras go to the virtual screen, like cutscenes (`IsFirstPerson`). Ladders and other actions follow the `CinemaActions` setting, camera pans during play `CinemaPans`. A pan is recognised by the game using another camera than its usual one (`CamCtrl->m_pExtraCamera_250`), or a fixed camera while the controls are stopped. Cuts between the two fade in from black.
 
 - `s_roomYaw` is the direction in the game's world that the player's room faces. The right stick turns it around the player's eyes. The body's direction never turns the view.
 - Movement: the entries for standing, walking, running, turning, aiming and the knife in the player's state table (0xC1BCD0) are wrapped. The body eases towards the head's direction, the game is told to walk forward or back, and the resulting step is pointed where the stick points relative to the head. The game's collision checks run afterwards.
 - Really walking more than 25 cm away from the character moves the character along.
 - The quick turn is instant.
+- When the player steps away, the body follows to within 4 cm. The view moves along only as far as the body really got, so walls don't drag it.
+- While aiming, the head also raises and lowers the gun: the arms' height (`s_aimHeight`, 0xC7A7D4) goes from -1 (61 degrees down) to 1 (71 degrees up). The stick adds to it. The game's sway has its own centre (`cPlWep::m_CenterX_28`), which has to move along.
 - While aiming, head turns also turn the gun, and the stick turns the view once the gun is about 35 degrees to the side.
 - After the virtual screen or a jump of more than 1.5 m, the view faces the way the character does.
 - While walking and aiming the eyes are 1.65 m above the feet, not at the animated head, so there is no head bob. In other states the view eases to the head bone (part 4).
@@ -131,8 +133,8 @@ Used while the player is in control, and for the animations that keep the game's
 ### Screen effects
 
 - `GX_VIConfigure_Impl` (0x976960) resets the scale of the game's 448 lines in every frame, while the game thread places its filters with it. That stretched the filters and showed characters several times over in cutscenes. `StereoReplay` puts the scale back right after the call.
-- Heat haze and splashes show a copy of the screen, projected with `C_MTXLightPerspective` (0x973530) for a picture with 336 lines. It is corrected for 448 lines and for each eye's projection. The orthographic variants still assume 336 lines.
+- Heat haze and splashes show a copy of the screen, projected with `C_MTXLightPerspective` (0x973530) for a picture with 336 lines. It is corrected for 448 lines and for each eye's projection. The orthographic variants still assume 336 lines. How far haze shifts pixels (`GXSetIndTexMtx`) is a part of the whole image, so it is scaled down to the eye's wider view.
 
-Checked with the simulated headset: walking and running in all directions (the steps match the stick to within a few degrees and the body follows the head to within 2), quick turn, the r206 cutscene, pause menu, load screen and back, scope camera and back. Not checked there: the fade, recentring with the headset's button, really walking around, ladders, and whether splashes still show their outline. Only Leon has been tried.
+Checked with the simulated headset: walking and running in all directions (the steps match the stick to within a few degrees and the body follows the head to within 2), quick turn, stepping around, aiming up and down, a camera pan, heat haze in r111, the r206 cutscene, pause menu, load screen and back, scope camera and back. Not checked there: the fade, recentring with the headset's button, ladders, `CinemaActions`, `Esp18` haze, and whether splashes still show their outline. Only Leon has been tried.
 
 Item pickups were confirmed comfortable in the headset.
