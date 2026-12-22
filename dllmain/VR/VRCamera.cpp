@@ -754,6 +754,7 @@ namespace
 
 			const uint32_t index = s_nextView++ % std::size(s_views);
 			s_views[index] = view;
+			s_views[index].gameFov = s_original.CamPoint_A4.Fovy_1C;
 			ApplyHead(cam, view);
 			const uint32_t tag = TagBits | index;
 			memcpy(&cam.ProjMat_64[3][0], &tag, sizeof(tag));

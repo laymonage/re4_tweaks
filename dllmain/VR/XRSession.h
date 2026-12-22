@@ -14,6 +14,7 @@ namespace re4t::vr
 		XrPosef head;     // midway between the eyes; both eyes are drawn with this orientation
 		float eyeX[2];    // sideways offset of each eye from the head
 		XrFovf fov[2];
+		float gameFov = 0; // the game's own vertical field of view in degrees
 	};
 
 	// Call from the render thread between frames; the images get the size of its current target.

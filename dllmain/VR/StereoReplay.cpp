@@ -58,6 +58,12 @@ namespace
 		int id;
 	};
 
+	struct IndirectMatrixCommand : Command
+	{
+		int id;
+		float mtx[2][3]; // how far a texture shifts the pixels of another one
+	};
+
 	// How many per-frame GXCopyTex textures are used. GXCopyTex advances the counter only when it creates a texture, so
 	// a replay has to see the same counter values as the first pass did, command by command.
 	struct CopyTexState
@@ -100,6 +106,7 @@ namespace
 	void* s_postProcess;
 	void* s_loadPosMtx;
 	void* s_loadTexMtx;
+	void* s_setIndirectMtx;
 	float* s_pViewportScale[4]; // GX screen lines to pixels: the setting, the value in use, and two saved copies
 	uint32_t* s_pBackBufferHeight;
 	uint32_t* s_pBackBufferWidth;
@@ -385,6 +392,7 @@ namespace
 		float x = 0, y = 0;           // projection scale
 		float shiftX = 0, shiftY = 0; // projection centre
 		float eyeX = 0;               // game units
+		float hazeX = 1, hazeY = 1;   // see MakeEyeView
 		float panel[3][3];            // takes the game's screen (x, y, w) to the panel as this eye sees it
 		float clip[4][4];             // edges of the panel's visible part
 	};
@@ -394,6 +402,15 @@ namespace
 		const XrFovf& f = view.fov[eye];
 		const float l = std::tan(f.angleLeft), r = std::tan(f.angleRight), u = std::tan(f.angleUp), d = std::tan(f.angleDown);
 		EyeView e = { 2 / (r - l), 2 / (u - d), (r + l) / (r - l), (u + d) / (u - d), view.eyeX[eye] * re4t::vr::UnitsPerMetre };
+
+		// Heat haze shifts pixels by a part of the whole image, which covers a much larger angle in the headset
+		if (view.gameFov > 1)
+		{
+			constexpr float VisibleHeight = 0.75f; // 336 of 448 lines
+			const float scale = std::tan(view.gameFov * 0.5f * 0.0174532924f);
+			e.hazeX = e.x * ScreenAspect * scale;
+			e.hazeY = e.y * VisibleHeight * scale;
+		}
 
 		// w is made larger than the game's own, so depth stays in range when part of the panel is nearer than its centre
 		constexpr float s = 2 / PanelDistance;
@@ -519,8 +536,8 @@ namespace
 				for (int c = 0; c < 4; c++)
 				{
 					const float w = -p[2][c];
-					m[0][c] = 0.5f * (e.x * p[0][c] + e.shiftX * p[2][c]) + centreX * w;
-					m[1][c] = -0.5f * (e.y * p[1][c] + e.shiftY * p[2][c]) + centreY * w;
+					m[0][c] = 0.5f * (e.x * p[0][c] + e.shiftX * p[2][c]) + (0.5f + (centreX - 0.5f) * e.hazeX) * w;
+					m[1][c] = -0.5f * (e.y * p[1][c] + e.shiftY * p[2][c]) + (0.5f + (centreY - 0.5f) * e.hazeY) * w;
 				}
 				m[0][3] -= 0.5f * e.x * e.eyeX;
 				return true;
@@ -546,7 +563,7 @@ namespace
 
 	struct Stats
 	{
-		uint32_t frames = 0, commands = 0, splitQueues = 0, afterCopyDisp = 0, argsChanged = 0, screenTextures = 0;
+		uint32_t frames = 0, commands = 0, splitQueues = 0, afterCopyDisp = 0, argsChanged = 0, screenTextures = 0, hazes = 0;
 		uint32_t maxBytes = 0, maxCommands = 0;
 		double passMs[2] = {}, maxPassMs[2] = {};
 		std::map<void*, uint32_t> histogram;
@@ -557,6 +574,7 @@ namespace
 	void PlayPass(Queue* q, uint32_t end, int eye, float eyeX, const EyeView* view = nullptr)
 	{
 		bool isPanel = false; // everything after post processing is 2D
+		size_t screenCopyAt = SIZE_MAX; // the last command that placed a screen copy
 		const bool first = eye == 0;
 		SwitchEye(eye);
 		auto& dests = s_history[eye].dests;
@@ -598,9 +616,27 @@ namespace
 					auto load = (MatrixCommand*)cmd;
 					float saved[3][4];
 					memcpy(saved, load->mtx, sizeof(saved));
-					s_stats.screenTextures += s_screenTexture.Fix(load, *view);
+					if (s_screenTexture.Fix(load, *view))
+					{
+						s_stats.screenTextures++;
+						screenCopyAt = i;
+					}
 					cmd->func(cmd);
 					memcpy(load->mtx, saved, sizeof(saved));
+				}
+				else if (view && (void*)cmd->func == s_setIndirectMtx && screenCopyAt < i && i - screenCopyAt < 10)
+				{
+					auto shift = (IndirectMatrixCommand*)cmd;
+					float saved[2][3];
+					memcpy(saved, shift->mtx, sizeof(saved));
+					for (int c = 0; c < 3; c++)
+					{
+						shift->mtx[0][c] *= view->hazeX;
+						shift->mtx[1][c] *= view->hazeY;
+					}
+					cmd->func(cmd);
+					memcpy(shift->mtx, saved, sizeof(saved));
+					s_stats.hazes++;
 				}
 				else
 				{
@@ -651,7 +687,7 @@ namespace
 			s_stats.splitQueues, s_stats.afterCopyDisp, s_stats.projections.size());
 		spd::log()->info("[VR]   address space free {:.0f} MB, largest block {:.0f} MB", freeMB, largest);
 		if (s_stats.screenTextures)
-			spd::log()->info("[VR]   screen copies projected per eye: {}", s_stats.screenTextures);
+			spd::log()->info("[VR]   screen copies projected per eye: {}, heat haze scaled: {}", s_stats.screenTextures, s_stats.hazes);
 		if (s_mode >= re4t::vr::ReplayTest::ZeroChange)
 			spd::log()->info("[VR]   CPU per pass: A avg {:.2f} max {:.2f} ms, B avg {:.2f} max {:.2f} ms; frames whose arguments changed during pass A: {}",
 				s_stats.passMs[0] / n, s_stats.maxPassMs[0], s_stats.passMs[1] / n, s_stats.maxPassMs[1], s_stats.argsChanged);
@@ -931,6 +967,7 @@ void re4t::vr::InitStereoReplay()
 		auto light = hook::pattern("55 8B EC D9 45 0C DC 0D ? ? ? ? D9 5D 0C D9 45 0C DC 0D ? ? ? ? D9 5D 0C D9 45 0C E8 ? ? ? ? D9 5D 0C D9 45 0C 8B 45 08 D9 E8 DE F1 D9 5D 0C D9 45 0C D9 C0 D8 75 10 D8 4D 14");
 		auto posMtx = hook::pattern("BA 3C 00 00 00 66 89 50 04 01 91 04 00 30 00 FF 81 08 00 30 00 57 8D 78 08 B9 0C 00 00 00 C7 00 ? ? ? ? F3 A5"); // [0] normals, [1] positions
 		auto texMtx = hook::pattern("C7 00 ? ? ? ? F3 A5 8B 4D 0C 5F 89 48 38 89 50 3C 5E");
+		auto indirect = hook::pattern("C7 00 ? ? ? ? 8B 11 89 50 0C 8B 51 04 89 50 10 8B 51 08 89 50 14 8B 51 0C 89 50 18 8B 51 10 89 50 1C 8B 49 14 8A 55 10");
 		uint32_t* configureCall = nullptr;
 		for (size_t i = 0; i < configure.size() && size.size() == 1; i++)
 		{
@@ -942,13 +979,14 @@ void re4t::vr::InitStereoReplay()
 				configureCall = configure.get(i).get<uint32_t>(10);
 		}
 		if (post.size() != 1 || scale.size() != 1 || size.size() != 1 || save.size() != 2 || !configureCall || light.size() != 1 ||
-			posMtx.size() != 2 || texMtx.size() != 1 || !InitCamera())
+			posMtx.size() != 2 || texMtx.size() != 1 || indirect.size() != 1 || !InitCamera())
 		{
-			spd::log()->error("[VR] unsupported game version ({} {} {} {} {} {} {} {}), VR stays off", post.size(), scale.size(), size.size(),
-				save.size(), configureCall != nullptr, light.size(), posMtx.size(), texMtx.size());
+			spd::log()->error("[VR] unsupported game version ({} {} {} {} {} {} {} {} {}), VR stays off", post.size(), scale.size(), size.size(),
+				save.size(), configureCall != nullptr, light.size(), posMtx.size(), texMtx.size(), indirect.size());
 			return;
 		}
 		s_loadPosMtx = *posMtx.get(1).get<void*>(32);
+		s_setIndirectMtx = *indirect.get(0).get<void*>(2);
 		s_loadTexMtx = *texMtx.get(0).get<void*>(2);
 		ReadCall(configureCall, VIConfigure_orig);
 		InjectHook(configureCall, VIConfigure_hook, HookType::Call);
