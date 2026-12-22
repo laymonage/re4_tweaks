@@ -590,11 +590,20 @@ namespace
 		if (*s_pViewportScale[0] != ours)
 			normal = *s_pViewportScale[0]; // the game has set it
 		const float scale = fill ? *s_pBackBufferHeight / 448.0f : normal;
-		// Every frame, and the saved copies too: the game thread saves and restores the setting around its shadow pass, and
-		// would otherwise bring back the old value
+		// The saved copies too: the game thread saves and restores the setting around its shadow pass, and would otherwise
+		// bring back the old value
 		ours = scale;
 		for (float* p : s_pViewportScale)
 			*p = scale;
+	}
+
+	// The game sets its own scale again in every frame. The game thread is recording the next frame at that time, and places
+	// its screen effects with it, so the value has to be put right immediately.
+	void(__cdecl* VIConfigure_orig)(uint16_t width, uint16_t height);
+	void __cdecl VIConfigure_hook(uint16_t width, uint16_t height)
+	{
+		VIConfigure_orig(width, height);
+		SetViewportScale(re4t::vr::IsSessionRunning());
 	}
 
 	void DrawForHeadset(Queue* q, uint32_t end, const re4t::vr::View* view)
@@ -817,11 +826,25 @@ void re4t::vr::InitStereoReplay()
 		auto scale = hook::pattern("74 2B D9 1D ? ? ? ? D9 45 0C D9 15 ? ? ? ? D9 45 F8 D9 1D ? ? ? ? D9 1D");
 		auto size = hook::pattern("55 8B EC A1 ? ? ? ? DB 05 ? ? ? ? 83 EC 08 85 C0 79 06 D8 05 ? ? ? ? 0F B7 4D 08");
 		auto save = hook::pattern("C7 04 01 ? ? ? ? D9 05 ? ? ? ? D9 15 ? ? ? ? D9 1D ? ? ? ? C3"); // [0] saves, [1] restores
-		if (post.size() != 1 || scale.size() != 1 || size.size() != 1 || save.size() != 2 || !InitCamera())
+		auto configure = hook::pattern("0F B7 48 0A 0F B7 50 08 51 52 E8");
+		uint32_t* configureCall = nullptr;
+		for (size_t i = 0; i < configure.size() && size.size() == 1; i++)
 		{
-			spd::log()->error("[VR] unsupported game version ({} {} {} {}), VR stays off", post.size(), scale.size(), size.size(), save.size());
+			const uint8_t* p = configure.get(i).get<uint8_t>(10);
+			p += 5 + *(const int32_t*)(p + 1);
+			while (*p == 0xE9)
+				p += 5 + *(const int32_t*)(p + 1);
+			if (p == size.get(0).get<uint8_t>(0))
+				configureCall = configure.get(i).get<uint32_t>(10);
+		}
+		if (post.size() != 1 || scale.size() != 1 || size.size() != 1 || save.size() != 2 || !configureCall || !InitCamera())
+		{
+			spd::log()->error("[VR] unsupported game version ({} {} {} {} {}), VR stays off", post.size(), scale.size(), size.size(),
+				save.size(), configureCall != nullptr);
 			return;
 		}
+		ReadCall(configureCall, VIConfigure_orig);
+		InjectHook(configureCall, VIConfigure_hook, HookType::Call);
 		// Its recorder stores the command with: mov dword ptr [ecx+eax], imm32
 		const uint8_t* p = post.get(0).get<uint8_t>(0);
 		p += 5 + *(const int32_t*)(p + 1);
