@@ -324,6 +324,7 @@ echo | set /p dummyName=#define GIT_BRANCH ^"%VAR%^" &gt;&gt; gitparams.h</Comma
   <ItemGroup Condition="'$(BuildVR)'=='true'">
     <ClCompile Include="VR\DeviceEx.cpp" />
     <ClCompile Include="VR\StereoReplay.cpp" />
+    <ClCompile Include="VR\VRCamera.cpp" />
     <ClCompile Include="VR\XRSession.cpp" />
   </ItemGroup>
   <Target Name="BuildOpenXRLoader" BeforeTargets="ClCompile" Condition="'$(BuildVR)'=='true'">
