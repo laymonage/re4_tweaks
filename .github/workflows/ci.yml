@@ -68,6 +68,7 @@ jobs:
             ${{ matrix.build-type }}/dinput8.dll
             ${{ matrix.build-type }}/dinput8.ini
             ${{ matrix.build-type }}/dinput8.pdb
+            ${{ matrix.build-type }}/openxr_loader.dll
           name: re4_tweaks_${{ steps.vars.outputs.type }}_${{ steps.vars.outputs.git_ref }}_${{ steps.vars.outputs.date }}
 
 permissions:

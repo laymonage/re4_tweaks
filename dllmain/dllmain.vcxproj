@@ -16,7 +16,8 @@
     <RootNamespace>dllmain</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <ProjectName>dllmain</ProjectName>
-    <!-- Compiles in VR support, off by default. Turn it on with msbuild /p:BuildVR=true, or a BuildVR=true environment variable. -->
+    <!-- Compiles in VR support, off by default. Turn it on with msbuild /p:BuildVR=true, or a BuildVR=true environment variable.
+         Needs the external/OpenXR-SDK submodule. -->
     <BuildVR Condition="'$(BuildVR)'==''">false</BuildVR>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -312,13 +313,22 @@ echo | set /p dummyName=#define GIT_BRANCH ^"%VAR%^" &gt;&gt; gitparams.h</Comma
   </ItemGroup>
   <ItemDefinitionGroup Condition="'$(BuildVR)'=='true'">
     <ClCompile>
+      <AdditionalIncludeDirectories>..\external\OpenXR-SDK\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>RE4T_VR;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <Link>
+      <AdditionalDependencies>$(OutDir)openxr_loader.lib;delayimp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>openxr_loader.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+    </Link>
   </ItemDefinitionGroup>
   <ItemGroup Condition="'$(BuildVR)'=='true'">
     <ClCompile Include="VR\DeviceEx.cpp" />
     <ClCompile Include="VR\StereoReplay.cpp" />
+    <ClCompile Include="VR\XRSession.cpp" />
   </ItemGroup>
+  <Target Name="BuildOpenXRLoader" BeforeTargets="ClCompile" Condition="'$(BuildVR)'=='true'">
+    <MSBuild Projects="..\external\openxr_loader\openxr_loader.vcxproj" Properties="Configuration=$(Configuration);Platform=$(Platform);OutDir=$(OutDir)" />
+  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

@@ -2,6 +2,17 @@
 
 Target: `bio4.exe` 1.1.0 (Steam), sha256 `dd227815...bbd9e0`, x86, D3D9. Work happens on the `vr` branch; VR is off by default.
 
+## Building
+
+VR is left out of the build by default. To compile it in, get the submodules and turn on `BuildVR`. The `Enabled` setting in `dinput8.ini` then switches VR on or off when the game starts.
+
+```
+git submodule update --init
+msbuild re4_tweaks.sln /p:Configuration=Release /p:BuildVR=true
+```
+
+For Visual Studio, set a `BuildVR=true` environment variable and restart it. The build also makes `openxr_loader.dll`.
+
 ## Decisions
 
 | Decision | Evidence |
